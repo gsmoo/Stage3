@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="160" viewBox="0 0 512 160" role="img" aria-labelledby="title">
+  <title id="title">Stage3</title>
+  <rect width="512" height="160" rx="24" fill="#17191f"/>
+  <text x="48" y="106" fill="#f2f4f7" font-family="Arial, Helvetica, sans-serif" font-size="80" font-weight="700">Stage</text>
+  <text x="270" y="106" fill="#f08a3c" font-family="Arial, Helvetica, sans-serif" font-size="80" font-weight="700">3</text>
+</svg>

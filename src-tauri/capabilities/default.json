@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capabilities for Stage3",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:default"]
+}

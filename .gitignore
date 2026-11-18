@@ -1,0 +1,8 @@
+node_modules
+dist
+.DS_Store
+*.local
+*.glbscene
+.stage3/
+src-tauri/target/
+src-tauri/gen/
