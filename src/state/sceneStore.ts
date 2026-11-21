@@ -1,5 +1,9 @@
 import { create } from "zustand";
 import * as THREE from "three";
+import { describeCreatedObject } from "../scene/createdObjects";
+import { restoreShadowCatcher, type ShadowCatcherSettings } from "../scene/shadowCatcher";
+import { captureInteractionBindings, restoreInteractionBindings, type InteractionBindings } from "../scene/interactionBindings";
+import type { ImageTargetData } from "../scene/imageTargets";
 import type { AnimationState, ExportPreferences, HoverInteractionTag, LightConfig, MaterialEffectConfig, ModelUpdateSnapshot, ObjectRegistry, ProjectWorkspace, SavedMaterialEffect, SceneNode, TransformMode, UploadedAsset, XrPreviewState, XrSettings } from "../types";
 
 type ObjectSnapshot = {
@@ -9,6 +13,7 @@ type ObjectSnapshot = {
   position: [number, number, number];
   rotation: [number, number, number];
   scale: [number, number, number];
+  camera?: { near: number; far: number; zoom: number; fov?: number };
   castShadow: boolean;
   receiveShadow: boolean;
   material: {
@@ -24,6 +29,7 @@ type ObjectSnapshot = {
 
 type SceneSnapshot = {
   objects: ObjectSnapshot[];
+  createdObjects: THREE.Object3D[];
   lights: LightConfig[];
   environmentPreset: SceneStore["environmentPreset"];
   environmentEnabled: boolean;
@@ -47,6 +53,7 @@ type SceneStore = {
   xrPreview: XrPreviewState;
   xrPreviewStopper: (() => Promise<void> | void) | null;
   hoveredInteractionTagIds: string[];
+  clickedInteractionTagIds: string[];
   lockedObjects: Record<string, boolean>;
   transformMode: TransformMode;
   transformSpace: "world" | "local";
@@ -67,6 +74,7 @@ type SceneStore = {
   lights: LightConfig[];
   materialEffects: Record<string, MaterialEffectConfig>;
   interactionTags: HoverInteractionTag[];
+  interactionBindings: InteractionBindings;
   animation: AnimationState;
   exportPreferences: ExportPreferences;
   modelUpdateSnapshot: ModelUpdateSnapshot | null;
@@ -79,7 +87,7 @@ type SceneStore = {
   };
   setModel: (asset: UploadedAsset | null) => void;
   updateModel: (asset: UploadedAsset) => void;
-  openSavedScene: (payload: { models: UploadedAsset[]; hdri: UploadedAsset | null; lights: LightConfig[]; environmentPreset: SceneStore["environmentPreset"]; environmentEnabled: boolean; backgroundEnabled: boolean; environmentIntensity: number; backgroundIntensity: number; environmentRotation: number; project?: ProjectWorkspace; helpers?: SceneStore["helpers"]; transformMode?: TransformMode; transformSpace?: "world" | "local"; activeViewportView?: string; animation?: AnimationState; exportPreferences?: ExportPreferences; xrSettings?: XrSettings; modelRestoreSnapshots?: Record<string, ModelUpdateSnapshot>; pendingMaterialEffects?: Record<string, SavedMaterialEffect[]>; interactionTags?: HoverInteractionTag[] }) => void;
+  openSavedScene: (payload: { interactionBindings?: InteractionBindings; shadowCatcher?: ShadowCatcherSettings; createdObjects?: Array<{ object: THREE.Object3D; locked: boolean }>; models: UploadedAsset[]; hdri: UploadedAsset | null; lights: LightConfig[]; environmentPreset: SceneStore["environmentPreset"]; environmentEnabled: boolean; backgroundEnabled: boolean; environmentIntensity: number; backgroundIntensity: number; environmentRotation: number; project?: ProjectWorkspace; helpers?: SceneStore["helpers"]; transformMode?: TransformMode; transformSpace?: "world" | "local"; activeViewportView?: string; animation?: AnimationState; exportPreferences?: ExportPreferences; xrSettings?: XrSettings; modelRestoreSnapshots?: Record<string, ModelUpdateSnapshot>; pendingMaterialEffects?: Record<string, SavedMaterialEffect[]>; interactionTags?: HoverInteractionTag[] }) => void;
   clearModelUpdateSnapshot: () => void;
   setHdri: (asset: UploadedAsset | null) => void;
   setSceneObjects: (assetId: string, nodes: SceneNode[], objects: ObjectRegistry) => void;
@@ -91,9 +99,12 @@ type SceneStore = {
   setPreviewMode: (enabled: boolean) => void;
   setViewportCamera: (camera: SceneStore["viewportCamera"]) => void;
   updateXrSettings: (patch: Partial<XrSettings>) => void;
+  updateImageTarget: (uuid: string, data: ImageTargetData) => void;
   setXrPreview: (patch: Partial<XrPreviewState>) => void;
   setXrPreviewStopper: (stopper: SceneStore["xrPreviewStopper"]) => void;
   setHoveredInteractionTagIds: (ids: string[]) => void;
+  toggleClickedInteractionTags: (ids: string[]) => void;
+  resetInteractionPreview: () => void;
   toggleObjectLock: (uuid: string) => void;
   renameObject: (uuid: string, name: string) => void;
   setTransformMode: (mode: TransformMode) => void;
@@ -111,7 +122,7 @@ type SceneStore = {
   updateLight: (id: string, patch: Partial<LightConfig>) => void;
   removeLight: (id: string) => void;
   updateMaterialEffect: (uuid: string, patch: Partial<MaterialEffectConfig>) => void;
-  createHoverInteractionTag: () => void;
+  createHoverInteractionTag: (trigger?: HoverInteractionTag["trigger"]) => void;
   updateInteractionTag: (id: string, patch: Partial<HoverInteractionTag>) => void;
   deleteInteractionTag: (id: string) => void;
   assignObjectToInteractionTag: (id: string, uuid: string) => void;
@@ -120,6 +131,7 @@ type SceneStore = {
   setAnimationClips: (clips: string[]) => void;
   setActiveClip: (clip: string | null, duration?: number, time?: number) => void;
   setAnimationPlaying: (playing: boolean) => void;
+  setAnimationAutoplay: (autoplay: boolean) => void;
   setAnimationLoop: (loop: boolean) => void;
   setAnimationSpeed: (speed: number) => void;
   setAnimationTime: (time: number) => void;
@@ -159,6 +171,7 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
   xrPreview: { active: false, status: "idle", error: null },
   xrPreviewStopper: null,
   hoveredInteractionTagIds: [],
+  clickedInteractionTagIds: [],
   lockedObjects: {},
   transformMode: "translate",
   transformSpace: "world",
@@ -204,6 +217,7 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
   ],
   materialEffects: {},
   interactionTags: [],
+  interactionBindings: {},
   exportPreferences: {
     sceneScriptPath: "src/scenes/preparedScene.ts",
     publicAssetsFolder: "public/assets/prepared-scene",
@@ -216,6 +230,7 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
     clips: [],
     activeClip: null,
     playing: false,
+    autoplay: false,
     loop: true,
     speed: 1,
     duration: 0,
@@ -254,12 +269,19 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
     }),
   openSavedScene: (payload) =>
     set((state) => {
-      const runtimeNodes = state.nodes.filter((node) => isRuntimeNode(node));
+      const runtimeNodes = state.nodes.filter((node) => isRuntimeNode(node) && !state.objects.get(node.uuid)?.userData.stage3Created);
       const runtimeObjects = new Map<string, THREE.Object3D>();
       runtimeNodes.forEach((node) => {
         const object = state.objects.get(node.uuid);
         if (object) runtimeObjects.set(node.uuid, object);
       });
+      restoreShadowCatcher(runtimeObjects.get("shadow-catcher-default"), payload.shadowCatcher);
+      const lockedObjects: Record<string, boolean> = {};
+      for (const { object, locked } of payload.createdObjects ?? []) {
+        runtimeObjects.set(object.uuid, object);
+        runtimeNodes.push(describeCreatedObject(object));
+        if (locked) lockedObjects[object.uuid] = true;
+      }
       return {
         model: payload.models[payload.models.length - 1] ?? null,
         models: payload.models,
@@ -273,19 +295,27 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
         environmentRotation: payload.environmentRotation,
         nodes: runtimeNodes,
         objects: runtimeObjects,
+        sceneCameras: runtimeNodes.filter((node) => node.isCamera).map(({ uuid, name }) => ({ uuid, name })),
         selectedUuid: null,
-        lockedObjects: {},
+        lockedObjects,
+        previewMode: false,
+        hoveredInteractionTagIds: [],
+        clickedInteractionTagIds: [],
+        history: { past: [], future: [], version: 0 },
         modelUpdateSnapshot: null,
         modelRestoreSnapshots: payload.modelRestoreSnapshots ?? {},
         pendingMaterialEffects: payload.pendingMaterialEffects ?? {},
         materialEffects: {},
         interactionTags: payload.interactionTags ?? [],
+        interactionBindings: payload.interactionBindings ?? {},
         project: payload.project ?? state.project,
         helpers: payload.helpers ?? state.helpers,
         transformMode: payload.transformMode ?? state.transformMode,
         transformSpace: payload.transformSpace ?? state.transformSpace,
         activeViewportView: payload.activeViewportView ?? "perspective",
-        animation: payload.animation ?? state.animation,
+        animation: payload.animation
+          ? { ...state.animation, ...payload.animation, autoplay: payload.animation.autoplay ?? false, playing: false }
+          : state.animation,
         exportPreferences: payload.exportPreferences ?? state.exportPreferences,
         xrSettings: payload.xrSettings ?? state.xrSettings,
         xrPreview: { active: false, status: "idle", error: null },
@@ -324,6 +354,7 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
       delete pendingMaterialEffects[assetId];
       const modelRestoreSnapshots = { ...state.modelRestoreSnapshots };
       delete modelRestoreSnapshots[assetId];
+      const bindings = { ...state.interactionBindings, ...captureInteractionBindings(state.objects, state.interactionTags) };
       return {
         nodes: sceneNodes,
         objects: nextObjects,
@@ -331,6 +362,8 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
         materialEffects,
         pendingMaterialEffects,
         modelRestoreSnapshots,
+        interactionTags: restoreInteractionBindings(state.interactionTags, bindings, assetId, objects),
+        interactionBindings: Object.fromEntries(Object.entries(bindings).filter(([, binding]) => binding.assetId !== assetId)),
         sceneCameras: sceneNodes.filter((node) => node.isCamera).map((node) => ({ uuid: node.uuid, name: node.name || node.type })),
       };
     }),
@@ -340,7 +373,8 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
       const nodes = sortSceneNodes([...state.nodes.filter((item) => item.uuid !== node.uuid), node]);
       const objects = new Map(state.objects);
       objects.set(node.uuid, object);
-      return { nodes, objects };
+      const sceneCameras = node.isCamera ? [...state.sceneCameras.filter((camera) => camera.uuid !== node.uuid), { uuid: node.uuid, name: node.name }] : state.sceneCameras;
+      return { nodes, objects, sceneCameras };
     }),
   unregisterRuntimeObject: (uuid) =>
     set((state) => {
@@ -349,6 +383,8 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
       return {
         nodes: state.nodes.filter((node) => node.uuid !== uuid),
         objects,
+        sceneCameras: state.sceneCameras.filter((camera) => camera.uuid !== uuid),
+        activeViewportView: state.activeViewportView === `camera:${uuid}` ? "perspective" : state.activeViewportView,
         selectedUuid: state.selectedUuid === uuid ? null : state.selectedUuid,
       };
     }),
@@ -378,16 +414,37 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
         lockedObjects,
         materialEffects,
         lights: state.lights.filter((light) => light.id !== uuid),
+        sceneCameras: state.sceneCameras.filter((camera) => !removed.has(camera.uuid)),
+        activeViewportView: removed.has(state.activeViewportView.slice("camera:".length)) ? "perspective" : state.activeViewportView,
         selectedUuid: null,
       };
     }),
   selectObject: (uuid) => set({ selectedUuid: uuid }),
-  setPreviewMode: (enabled) => set({ previewMode: enabled, selectedUuid: enabled ? null : get().selectedUuid, hoveredInteractionTagIds: [] }),
+  setPreviewMode: (enabled) => set({ previewMode: enabled, selectedUuid: enabled ? null : get().selectedUuid, hoveredInteractionTagIds: [], clickedInteractionTagIds: [] }),
   setViewportCamera: (camera) => set({ viewportCamera: camera }),
   updateXrSettings: (patch) => set((state) => ({ xrSettings: { ...state.xrSettings, ...patch } })),
+  updateImageTarget: (uuid, data) => set((state) => {
+    const object = state.objects.get(uuid);
+    if (object?.userData.stage3CreateKind !== "xr-image") return state;
+    object.userData.stage3ImageTarget = data;
+    return { objects: new Map(state.objects) };
+  }),
   setXrPreview: (patch) => set((state) => ({ xrPreview: { ...state.xrPreview, ...patch } })),
   setXrPreviewStopper: (stopper) => set({ xrPreviewStopper: stopper }),
-  setHoveredInteractionTagIds: (ids) => set({ hoveredInteractionTagIds: ids }),
+  setHoveredInteractionTagIds: (ids) => set((state) => ids.length === state.hoveredInteractionTagIds.length && ids.every((id, index) => id === state.hoveredInteractionTagIds[index])
+    ? state : { hoveredInteractionTagIds: ids }),
+  toggleClickedInteractionTags: (ids) => {
+    if (!ids.length) return;
+    set((state) => {
+      const active = new Set(state.clickedInteractionTagIds);
+      for (const id of ids) {
+        if (active.has(id)) active.delete(id);
+        else active.add(id);
+      }
+      return { clickedInteractionTagIds: [...active] };
+    });
+  },
+  resetInteractionPreview: () => set({ hoveredInteractionTagIds: [], clickedInteractionTagIds: [] }),
   toggleObjectLock: (uuid) =>
     set((state) => ({
       lockedObjects: {
@@ -418,11 +475,15 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
   setSceneCameras: (cameras) => set({ sceneCameras: cameras }),
   setActiveViewportView: (view) => set({ activeViewportView: view }),
   addLight: (type) =>
-    set((state) => ({
-      lights: [...state.lights, makeLight(type, state.lights.length + 1)],
-    })),
+    set((state) => {
+      const light = makeLight(type, state.lights.length + 1);
+      return { lights: [...state.lights, light], selectedUuid: light.id };
+    }),
   updateLight: (id, patch) =>
-    set((state) => ({ lights: state.lights.map((light) => (light.id === id ? { ...light, ...patch } : light)) })),
+    set((state) => ({
+      lights: state.lights.map((light) => light.id === id ? { ...light, ...patch } : light),
+      nodes: patch.name === undefined ? state.nodes : state.nodes.map((node) => node.uuid === id ? { ...node, name: patch.name! } : node),
+    })),
   removeLight: (id) => set((state) => ({ lights: state.lights.filter((light) => light.id !== id) })),
   updateMaterialEffect: (uuid, patch) =>
     set((state) => ({
@@ -431,9 +492,9 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
         [uuid]: mergeMaterialEffect(state.materialEffects[uuid] ?? defaultMaterialEffect(), patch),
       },
     })),
-  createHoverInteractionTag: () =>
+  createHoverInteractionTag: (trigger = "hover") =>
     set((state) => ({
-      interactionTags: [...state.interactionTags, defaultHoverInteractionTag(state.interactionTags.length + 1)],
+      interactionTags: [...state.interactionTags, defaultHoverInteractionTag(state.interactionTags.length + 1, trigger)],
     })),
   updateInteractionTag: (id, patch) =>
     set((state) => ({
@@ -449,7 +510,11 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
   removeObjectFromInteractionTag: (id, uuid) =>
     set((state) => ({
       interactionTags: state.interactionTags.map((tag) => tag.id === id
-        ? { ...tag, objectUuids: tag.objectUuids.filter((assigned) => assigned !== uuid) }
+        ? {
+            ...tag,
+            objectUuids: tag.objectUuids.filter((assigned) => assigned !== uuid),
+            materialTargets: Object.fromEntries(Object.entries(tag.materialTargets ?? {}).filter(([objectUuid]) => objectUuid !== uuid)),
+          }
         : tag),
     })),
   updateExportPreferences: (patch) =>
@@ -480,6 +545,7 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
       animation: { ...state.animation, activeClip: clip, duration, time, playing: false },
     })),
   setAnimationPlaying: (playing) => set((state) => ({ animation: { ...state.animation, playing } })),
+  setAnimationAutoplay: (autoplay) => set((state) => ({ animation: { ...state.animation, autoplay } })),
   setAnimationLoop: (loop) => set((state) => ({ animation: { ...state.animation, loop } })),
   setAnimationSpeed: (speed) => set((state) => ({ animation: { ...state.animation, speed } })),
   setAnimationTime: (time) => set((state) => ({ animation: { ...state.animation, time } })),
@@ -503,8 +569,10 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
       if (!previous) return state;
 
       const current = captureSnapshot(state);
-      applySnapshot(previous, state.objects);
+      const scene = restoreCreatedObjectMembership(previous, state);
+      applySnapshot(previous, scene.objects);
       return {
+        ...scene,
         lights: previous.lights.map(cloneLight),
         environmentPreset: previous.environmentPreset,
         environmentEnabled: previous.environmentEnabled,
@@ -525,8 +593,10 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
       if (!next) return state;
 
       const current = captureSnapshot(state);
-      applySnapshot(next, state.objects);
+      const scene = restoreCreatedObjectMembership(next, state);
+      applySnapshot(next, scene.objects);
       return {
+        ...scene,
         lights: next.lights.map(cloneLight),
         environmentPreset: next.environmentPreset,
         environmentEnabled: next.environmentEnabled,
@@ -564,12 +634,13 @@ export const DEFAULT_MATERIAL_EFFECT: MaterialEffectConfig = {
   },
 };
 
-function defaultHoverInteractionTag(index: number): HoverInteractionTag {
+function defaultHoverInteractionTag(index: number, trigger: HoverInteractionTag["trigger"]): HoverInteractionTag {
   return {
-    id: `hover-${crypto.randomUUID()}`,
-    name: `Hover ${index}`,
-    trigger: "hover",
+    id: `${trigger}-${crypto.randomUUID()}`,
+    name: `${trigger === "hover" ? "Hover" : "Click"} ${index}`,
+    trigger,
     objectUuids: [],
+    materialTargets: {},
     effects: {
       pulse: { enabled: true, color: "#7dff93", intensity: 1, speed: 1 },
       lighting: { enabled: false, color: "#ffffff", intensity: 1 },
@@ -593,7 +664,7 @@ function mergeMaterialEffect(current: MaterialEffectConfig, patch: Partial<Mater
 }
 
 function isRuntimeNode(node: SceneNode) {
-  return node.isLight || Boolean(node.runtimeKind);
+  return !node.assetId;
 }
 
 function sortSceneNodes(nodes: SceneNode[]) {
@@ -659,6 +730,7 @@ export function captureModelUpdateSnapshot(state: Pick<SceneStore, "objects" | "
     }),
     animation: {
       activeClip: state.animation.activeClip,
+      autoplay: state.animation.autoplay,
       loop: state.animation.loop,
       speed: state.animation.speed,
     },
@@ -689,6 +761,7 @@ function getObjectPath(object: THREE.Object3D) {
 
 function captureSnapshot(state: Pick<SceneStore, "objects" | "lights" | "environmentPreset" | "environmentEnabled" | "backgroundEnabled" | "environmentIntensity" | "backgroundIntensity" | "environmentRotation">): SceneSnapshot {
   return {
+    createdObjects: [...state.objects.values()].filter((object) => object.userData.stage3Created),
     objects: Array.from(state.objects.values()).map((object) => {
       const material = object instanceof THREE.Mesh ? object.material : null;
       const primaryMaterial = Array.isArray(material) ? material[0] : material;
@@ -701,6 +774,9 @@ function captureSnapshot(state: Pick<SceneStore, "objects" | "lights" | "environ
         position: object.position.toArray() as [number, number, number],
         rotation: [object.rotation.x, object.rotation.y, object.rotation.z],
         scale: object.scale.toArray() as [number, number, number],
+        camera: object instanceof THREE.PerspectiveCamera || object instanceof THREE.OrthographicCamera
+          ? { near: object.near, far: object.far, zoom: object.zoom, fov: object instanceof THREE.PerspectiveCamera ? object.fov : undefined }
+          : undefined,
         castShadow: object instanceof THREE.Mesh ? object.castShadow : false,
         receiveShadow: object instanceof THREE.Mesh ? object.receiveShadow : false,
         material: standardMaterial
@@ -726,6 +802,26 @@ function captureSnapshot(state: Pick<SceneStore, "objects" | "lights" | "environ
   };
 }
 
+function restoreCreatedObjectMembership(snapshot: SceneSnapshot, state: SceneStore) {
+  const objects = new Map(state.objects);
+  const currentCreated = new Set([...objects.values()].filter((object) => object.userData.stage3Created).map((object) => object.uuid));
+  currentCreated.forEach((uuid) => objects.delete(uuid));
+  snapshot.createdObjects.forEach((object) => objects.set(object.uuid, object));
+  const previousNames = new Map(snapshot.objects.map(({ uuid, name }) => [uuid, name]));
+  const nodes = sortSceneNodes([
+    ...state.nodes.filter((node) => !currentCreated.has(node.uuid)),
+    ...snapshot.createdObjects.map(describeCreatedObject),
+  ].map((node) => ({ ...node, name: previousNames.get(node.uuid) ?? node.name })));
+  return {
+    objects,
+    nodes,
+    selectedUuid: state.selectedUuid && objects.has(state.selectedUuid) ? state.selectedUuid : null,
+    sceneCameras: nodes.filter((node) => node.isCamera).map(({ uuid, name }) => ({ uuid, name })),
+    activeViewportView: state.activeViewportView.startsWith("camera:") && !objects.has(state.activeViewportView.slice(7))
+      ? "perspective" : state.activeViewportView,
+  };
+}
+
 function applySnapshot(snapshot: SceneSnapshot, objects: ObjectRegistry) {
   snapshot.objects.forEach((item) => {
     const object = objects.get(item.uuid);
@@ -736,6 +832,14 @@ function applySnapshot(snapshot: SceneSnapshot, objects: ObjectRegistry) {
     object.position.fromArray(item.position);
     object.rotation.set(item.rotation[0], item.rotation[1], item.rotation[2]);
     object.scale.fromArray(item.scale);
+
+    if (item.camera && (object instanceof THREE.PerspectiveCamera || object instanceof THREE.OrthographicCamera)) {
+      object.near = item.camera.near;
+      object.far = item.camera.far;
+      object.zoom = item.camera.zoom;
+      if (object instanceof THREE.PerspectiveCamera && item.camera.fov !== undefined) object.fov = item.camera.fov;
+      object.updateProjectionMatrix();
+    }
 
     if (object instanceof THREE.Mesh) {
       object.castShadow = item.castShadow;
@@ -760,7 +864,7 @@ function cloneLight(light: LightConfig): LightConfig {
 }
 
 function snapshotsEqual(a: SceneSnapshot, b: SceneSnapshot) {
-  return JSON.stringify(a) === JSON.stringify(b);
+  return JSON.stringify({ ...a, createdObjects: undefined }) === JSON.stringify({ ...b, createdObjects: undefined });
 }
 
 export const getSelectedObject = () => {

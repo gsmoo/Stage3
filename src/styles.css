@@ -417,7 +417,7 @@ button {
 
 .export-path-row {
   display: grid;
-  grid-template-columns: 86px minmax(0, 1fr);
+  grid-template-columns: 86px minmax(0, 1fr) auto;
   align-items: center;
   gap: 10px;
   color: #b0b0b0;
@@ -703,6 +703,19 @@ button {
   white-space: nowrap;
 }
 
+.interaction-object-group {
+  display: grid;
+  gap: 6px;
+}
+
+.interaction-materials {
+  display: grid;
+  gap: 5px;
+  margin: 0 0 8px 12px;
+  padding-left: 10px;
+  border-left: 1px solid #3a3a3a;
+}
+
 .global-panel-empty {
   display: grid;
   align-content: center;
@@ -968,7 +981,7 @@ button {
 .viewport-tools {
   position: absolute;
   z-index: 5;
-  top: 12px;
+  top: 62px;
   left: 12px;
   padding: 6px;
   border: 1px solid #383838;
@@ -976,6 +989,19 @@ button {
   background: rgba(18, 21, 28, 0.88);
   backdrop-filter: blur(10px);
 }
+
+.viewport-create { position: absolute; z-index: 7; top: 12px; left: 12px; }
+.viewport-create .create-trigger { height: 36px; gap: 6px; padding: 0 10px; }
+.viewport-create .create-trigger.active { border-color: #7df9c2; color: #7df9c2; }
+.image-target-progress { position: absolute; top: 0; left: calc(100% + 8px); padding: 9px 12px; white-space: nowrap; background: #242a34; border-radius: 6px; }
+.image-target-thumbnail { display: block; width: 100%; max-height: 150px; object-fit: contain; }
+.mindar-preview-content { position: absolute; inset: 0; }
+.viewport-create-menu { position: absolute; top: 38px; left: 0; z-index: 30; display: grid; grid-template-columns: repeat(2, minmax(150px, 1fr)); width: 380px; max-height: min(620px, calc(100vh - 150px)); overflow: auto; padding: 10px; border: 1px solid #444a58; border-radius: 9px; background: rgba(27, 29, 35, .98); box-shadow: 0 18px 50px rgba(0,0,0,.45); }
+.create-section { display: grid; align-content: start; gap: 2px; padding: 7px; }
+.create-section strong { padding: 4px 7px; color: #8fffc8; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
+.viewport-create-menu .create-section button { width: 100%; padding: 7px 9px; border: 0; border-radius: 4px; background: transparent; color: #ddd; text-align: left; cursor: pointer; }
+.viewport-create-menu .create-section button:hover:not(:disabled) { background: #343944; color: #fff; }
+.viewport-create-menu .create-section button:disabled { opacity: .42; cursor: default; }
 
 .viewport-camera-menu {
   position: absolute;

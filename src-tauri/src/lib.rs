@@ -95,6 +95,8 @@ pub fn run() {
       let paste = PredefinedMenuItem::paste(app, None)?;
       let select_all = PredefinedMenuItem::select_all(app, None)?;
       let edit = Submenu::with_items(app, "Edit", true, &[&undo, &redo, &edit_separator, &cut, &copy, &paste, &select_all])?;
+      let open_create = MenuItem::with_id(app, "open-create", "Open Create Menu", true, None::<&str>)?;
+      let create = Submenu::with_items(app, "Create", true, &[&open_create])?;
 
       let fullscreen = PredefinedMenuItem::fullscreen(app, None)?;
       let view = Submenu::with_items(app, "View", true, &[&fullscreen])?;
@@ -103,7 +105,7 @@ pub fn run() {
       let window = Submenu::with_items(app, "Window", true, &[&minimize, &close])?;
       let help_item = MenuItem::new(app, "Stage3 Help", true, None::<&str>)?;
       let help = Submenu::with_items(app, "Help", true, &[&help_item])?;
-      let menu = Menu::with_items(app, &[&application, &file, &edit, &view, &window, &help])?;
+      let menu = Menu::with_items(app, &[&application, &file, &edit, &create, &view, &window, &help])?;
       app.set_menu(menu)?;
       Ok(())
     })
@@ -113,6 +115,7 @@ pub fn run() {
         "save-scene" => Some("menu-save-scene"),
         "open-scene" => Some("menu-open-scene"),
         "export-scene" => Some("menu-export-scene"),
+        "open-create" => Some("menu-create"),
         _ => None,
       };
       if let Some(event_name) = event_name {

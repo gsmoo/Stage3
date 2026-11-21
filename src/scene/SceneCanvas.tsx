@@ -1,8 +1,14 @@
-import { Bounds, Grid, Html, OrbitControls, TransformControls, useEnvironment } from "@react-three/drei";
-import { Canvas, ThreeEvent, useFrame, useThree } from "@react-three/fiber";
+import { Bounds, Grid, Html, OrbitControls, Outlines, TransformControls, useEnvironment } from "@react-three/drei";
+import { Canvas, createPortal, useFrame, useThree } from "@react-three/fiber";
 import type React from "react";
-import { Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
+import { cameraStateKey, readCameraPose, writeCameraPose, type SceneCamera } from "./cameraNavigation";
+import { createLightHelper, lightHelperOwner } from "./lightHelpers";
+import { createWebXRRuntime } from "./webXRRuntime.js";
+import { getImageTarget } from "./imageTargets";
+import { buildImageTargetPreview, imagePreviewClips } from "./imageTargetPreview";
+import { RectAreaLightUniformsLib } from "three/examples/jsm/lights/RectAreaLightUniformsLib.js";
 import { KTX2Loader } from "three/examples/jsm/loaders/KTX2Loader.js";
 import { DRACOLoader } from "three/examples/jsm/loaders/DRACOLoader.js";
 import { EXRLoader } from "three/examples/jsm/loaders/EXRLoader.js";
@@ -33,120 +39,165 @@ export function SceneCanvas() {
   );
 }
 
-type BrowserXrSession = {
-  addEventListener: (type: string, listener: () => void) => void;
-  removeEventListener: (type: string, listener: () => void) => void;
-  end: () => Promise<void>;
-};
-
 function WebXrPreviewRuntime() {
   const gl = useThree((state) => state.gl);
-  const settings = useSceneStore((state) => state.xrSettings);
-  const preview = useSceneStore((state) => state.xrPreview);
-  const setPreview = useSceneStore((state) => state.setXrPreview);
-  const setStopper = useSceneStore((state) => state.setXrPreviewStopper);
+  const scene = useThree((state) => state.scene);
+  const runtime = useRef<ReturnType<typeof createWebXRRuntime> | null>(null);
+  const active = useSceneStore((state) => state.xrPreview.active);
 
   useEffect(() => {
-    if (!preview.active || settings.mode === "image-target") return;
-    let session: BrowserXrSession | null = null;
-    let cancelled = false;
+    const store = useSceneStore.getState();
+    let alive = true;
+    const controller = createWebXRRuntime(THREE, gl, {
+      scene,
+      pick: (ray) => {
+        const roots = getInteractionRoots(useSceneStore.getState().objects);
+        return ray.intersectObjects(roots, true).find(({ object }) => isPickableModelMesh(object) && !object.userData.stage3EditorMarker);
+      },
+      onHover: (hits) => {
+        const state = useSceneStore.getState();
+        const matched = new Set(hits.flatMap((object) => getInteractionTagIds(object, getModelRoot(object), state.interactionTags, "hover")));
+        state.setHoveredInteractionTagIds([...matched].sort());
+      },
+      onSelect: (ray) => {
+        const state = useSceneStore.getState();
+        const hit = ray.intersectObjects(getInteractionRoots(state.objects), true).find(({ object }) => isPickableModelMesh(object) && !object.userData.stage3EditorMarker);
+        if (hit) state.toggleClickedInteractionTags(getInteractionTagIds(hit.object, getModelRoot(hit.object), state.interactionTags, "click"));
+      },
+      onEnd: () => {
+        store.resetInteractionPreview();
+        if (!alive) return;
+        store.setXrPreviewStopper(null);
+        store.setXrPreview({ active: false, status: "idle", error: null });
+      },
+    });
+    runtime.current = controller;
     const start = async () => {
-      const xr = (navigator as Navigator & { xr?: { requestSession: (mode: string, options?: Record<string, unknown>) => Promise<BrowserXrSession> } }).xr;
-      if (!xr) {
-        setPreview({ active: false, status: "error", error: "WebXR is not available in this browser or device." });
-        return;
-      }
+      const current = useSceneStore.getState();
+      if (current.xrPreview.active || current.xrSettings.mode === "image-target") return;
+      store.resetInteractionPreview();
+      store.setXrPreview({ active: true, status: "starting", error: null });
       try {
-        const isSurfaceMode = settings.mode === "ar-surface";
-        session = await xr.requestSession(isSurfaceMode ? "immersive-ar" : "immersive-vr", isSurfaceMode
-          ? { requiredFeatures: ["hit-test"], optionalFeatures: ["anchors", "light-estimation", "dom-overlay"] }
-          : { optionalFeatures: ["local-floor", "hand-tracking"] });
-        if (cancelled) {
-          await session.end();
-          return;
-        }
-        const onEnd = () => {
-          setStopper(null);
-          setPreview({ active: false, status: "idle", error: null });
-        };
-        session.addEventListener("end", onEnd);
-        gl.xr.enabled = true;
-        await gl.xr.setSession(session as never);
-        setStopper(async () => {
-          if (session) await session.end();
-        });
-        setPreview({ status: "active", error: null });
+        const origin = [...current.objects.values()].find((object) => object.userData.stage3CreateKind === "xr-origin");
+        await controller.start(current.xrSettings.mode === "ar-surface" ? "immersive-ar" : "immersive-vr", origin);
+        if (!alive || !controller.isPresenting()) return;
+        store.setXrPreviewStopper(controller.stop);
+        store.setXrPreview({ status: "active" });
       } catch (error) {
-        if (!cancelled) setPreview({ active: false, status: "error", error: error instanceof Error ? error.message : "Could not start the XR session." });
+        if (alive) store.setXrPreview({ active: false, status: "error", error: error instanceof Error ? error.message : "Could not start WebXR." });
       }
     };
-    void start();
+    window.addEventListener("stage3:start-webxr", start);
     return () => {
-      cancelled = true;
-      setStopper(null);
-      if (session) void session.end();
+      alive = false;
+      window.removeEventListener("stage3:start-webxr", start);
+      controller.dispose();
+      runtime.current = null;
     };
-  }, [gl, preview.active, setPreview, setStopper, settings.mode]);
+  }, [gl, scene]);
 
+  useEffect(() => {
+    if (!active) runtime.current?.dispose();
+  }, [active]);
+  useFrame((_, __, frame) => runtime.current?.update(frame));
   return null;
 }
 
 function MindArImageTargetPreview() {
   const settings = useSceneStore((state) => state.xrSettings);
-  const preview = useSceneStore((state) => state.xrPreview);
-  const models = useSceneStore((state) => state.models);
-  const setPreview = useSceneStore((state) => state.setXrPreview);
-  const setStopper = useSceneStore((state) => state.setXrPreviewStopper);
+  const active = useSceneStore((state) => state.xrPreview.active);
   const hostRef = useRef<HTMLDivElement>(null);
-  const imageTarget = settings.imageTarget;
 
   useEffect(() => {
-    if (!preview.active || settings.mode !== "image-target" || !imageTarget || !hostRef.current) return;
+    if (!active || settings.mode !== "image-target" || !hostRef.current) return;
     const host = hostRef.current;
+    const store = useSceneStore.getState();
+    const targets = [...store.objects.values()].filter((object) => getImageTarget(object));
+    const target = targets.find((object) => object.uuid === settings.activeImageTargetId) ?? targets[0];
+    const data = getImageTarget(target);
+    const database = data?.mindData ?? settings.imageTarget?.url;
     let disposed = false;
-    let mindar: {
-      start: () => Promise<void>;
-      stop: () => Promise<void>;
-      renderer: THREE.WebGLRenderer;
-      scene: THREE.Scene;
-      camera: THREE.Camera;
-      addAnchor: (index: number) => { group: THREE.Group };
-    } | null = null;
+    let ready = false;
+    let mindar: InstanceType<typeof import("mind-ar/dist/mindar-image-three.prod.js")["MindARThree"]> | null = null;
+    const previewHost = document.createElement("div");
+    previewHost.className = "mindar-preview-content";
+    host.append(previewHost);
+
+    const cleanUp = () => {
+      const preview = mindar;
+      if (!preview) return;
+      mindar = null;
+      preview.renderer.setAnimationLoop(null);
+      if (ready) {
+        try { void Promise.resolve(preview.stop()).catch(() => undefined); } catch { /* Release tracks below. */ }
+      }
+      previewHost.querySelectorAll("video").forEach((video) => {
+        if (video.srcObject instanceof MediaStream) video.srcObject.getTracks().forEach((track) => track.stop());
+      });
+      preview.renderer.dispose();
+    };
+
     const start = async () => {
-      const model = models[models.length - 1];
-      if (!model) throw new Error("Import a GLB before starting Image Target preview.");
+      if (!database) throw new Error("Choose an image target before starting preview.");
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error("A camera and a secure browser context are required for Image Target.");
       const { MindARThree } = await import("mind-ar/dist/mindar-image-three.prod.js");
       if (disposed) return;
-      mindar = new MindARThree({ container: host, imageTargetSrc: imageTarget.url });
-      const anchor = mindar.addAnchor(0);
-      const gltf = await new GLTFLoader().loadAsync(model.url);
+      let content: THREE.Object3D;
+      const mixers: THREE.AnimationMixer[] = [];
+      if (target && data) {
+        const prepared = buildImageTargetPreview(target, data, store.objects);
+        content = prepared.group;
+        mixers.push(...prepared.mixers);
+      } else {
+        const model = store.models[store.models.length - 1];
+        if (!model) throw new Error("Import a GLB before starting Image Target preview.");
+        const gltf = await new GLTFLoader().loadAsync(model.url);
+        content = gltf.scene;
+        content.scale.setScalar(settings.imageScale);
+      }
       if (disposed) return;
-      gltf.scene.scale.setScalar(settings.imageScale);
-      anchor.group.add(gltf.scene);
-      await mindar.start();
-      if (disposed) return;
-      mindar.renderer.setAnimationLoop(() => mindar?.renderer.render(mindar.scene, mindar.camera));
-      setStopper(async () => {
-        mindar?.renderer.setAnimationLoop(null);
-        if (mindar) await mindar.stop();
+      const preview = new MindARThree({ container: previewHost, imageTargetSrc: database, uiLoading: "no", uiScanning: "no", uiError: "no" });
+      mindar = preview;
+      preview.scene.add(new THREE.HemisphereLight("#ffffff", "#637087", 2));
+      const light = new THREE.DirectionalLight("#ffffff", 2);
+      light.position.set(2, 3, 4);
+      preview.scene.add(light);
+      const anchor = preview.addAnchor(0);
+      anchor.group.add(content);
+      await preview.start();
+      ready = true;
+      if (disposed) { cleanUp(); return; }
+      const animation = store.animation;
+      if (animation.autoplay && animation.activeClip) {
+        mixers.forEach((mixer) => {
+          const root = mixer.getRoot();
+          const actions = root instanceof THREE.Object3D ? root.animations : [];
+          const clip = THREE.AnimationClip.findByName(actions, animation.activeClip!);
+          if (clip) mixer.clipAction(clip).setLoop(animation.loop ? THREE.LoopRepeat : THREE.LoopOnce, Infinity).setEffectiveTimeScale(animation.speed).play();
+        });
+      }
+      const clock = new THREE.Clock();
+      preview.renderer.setAnimationLoop(() => {
+        const delta = Math.min(clock.getDelta(), 0.1);
+        mixers.forEach((mixer) => mixer.update(delta));
+        preview.renderer.render(preview.scene, preview.camera);
       });
-      setPreview({ status: "active", error: null });
+      store.setXrPreviewStopper(cleanUp);
+      store.setXrPreview({ status: "active", error: null });
     };
     void start().catch((error) => {
-      if (!disposed) setPreview({ active: false, status: "error", error: error instanceof Error ? error.message : "Could not start MindAR preview." });
+      cleanUp();
+      if (!disposed) store.setXrPreview({ active: false, status: "error", error: error instanceof Error ? error.message : "Could not start the camera." });
     });
     return () => {
       disposed = true;
-      setStopper(null);
-      if (mindar) {
-        mindar.renderer.setAnimationLoop(null);
-        void mindar.stop();
-      }
-      host.replaceChildren();
+      store.setXrPreviewStopper(null);
+      if (ready) cleanUp();
+      previewHost.remove();
     };
-  }, [imageTarget, models, preview.active, setPreview, setStopper, settings.imageScale, settings.mode]);
+  }, [active, settings.activeImageTargetId, settings.imageScale, settings.imageTarget, settings.mode]);
 
-  return <div ref={hostRef} className={`mindar-preview ${preview.active && settings.mode === "image-target" ? "active" : ""}`} />;
+  return <div ref={hostRef} className={`mindar-preview ${active && settings.mode === "image-target" ? "active" : ""}`} />;
 }
 
 function SceneContents() {
@@ -160,7 +211,7 @@ function SceneContents() {
   const environmentRotation = useSceneStore((state) => state.environmentRotation);
   const helpers = useSceneStore((state) => state.helpers);
   const selectedUuid = useSceneStore((state) => state.selectedUuid);
-  const previewMode = useSceneStore((state) => state.previewMode);
+  const previewMode = useSceneStore((state) => state.previewMode || (state.xrPreview.active && state.xrSettings.mode !== "image-target"));
   const transformMode = useSceneStore((state) => state.transformMode);
   const transformSpace = useSceneStore((state) => state.transformSpace);
   const objects = useSceneStore((state) => state.objects);
@@ -168,7 +219,8 @@ function SceneContents() {
   const lights = useSceneStore((state) => state.lights);
   const [orbitEnabled, setOrbitEnabled] = useState(true);
   const selected = selectedUuid ? objects.get(selectedUuid) ?? null : null;
-  const transformTarget = selected && !lockedObjects[selected.uuid] ? getTransformTarget(selected) : null;
+  const activeView = useSceneStore((state) => state.activeViewportView);
+  const transformTarget = selected && !lockedObjects[selected.uuid] && activeView !== `camera:${selected.uuid}` ? selected : null;
 
   return (
     <>
@@ -176,8 +228,8 @@ function SceneContents() {
       <ViewportSizeSync />
       <ViewportInteractionController />
       <CameraControlsRig selected={selected} enabled={orbitEnabled} />
-      {helpers.grid && <Grid args={[20, 20]} cellColor="#3f4555" sectionColor="#6d7486" fadeDistance={26} fadeStrength={0} infiniteGrid />}
-      {helpers.axes && <axesHelper args={[2.5]} />}
+      {helpers.grid && !previewMode && <Grid args={[40, 40]} cellColor="#3f4555" sectionColor="#6d7486" fadeDistance={1000} fadeStrength={0} />}
+      {helpers.axes && !previewMode && <axesHelper args={[2.5]} />}
       <Suspense fallback={<EnvironmentLoadFallback />}>
         {(environmentEnabled || backgroundEnabled) &&
           (hdri ? (
@@ -188,19 +240,21 @@ function SceneContents() {
       </Suspense>
       <EnvironmentState enabled={environmentEnabled} background={backgroundEnabled} />
       <EditableLights />
+      <CreatedRuntimeObjects />
+      {!previewMode && <EditorObjectMarkers />}
       <MaterialEffectsRuntime />
       {lights.map((light) => (
-        <ConfiguredLight key={light.id} config={light} showHelper={helpers.lights} />
+        <ConfiguredLight key={light.id} config={light} showHelper={!previewMode && helpers.lights} />
       ))}
-      {helpers.lights && <ImportedLightHelpers />}
+      {!previewMode && helpers.lights && <ImportedLightHelpers />}
       <Suspense fallback={<ModelLoadFallback />}>
-        {models.length ? models.map((model) => <LoadedModel key={model.id} asset={model} />) : <EmptyStage />}
+        {models.map((model) => <LoadedModel key={model.id} asset={model} />)}
       </Suspense>
       <HoverInteractionRuntime />
       {!previewMode && transformTarget && (
         <>
           <EditableTransformControls object={transformTarget} mode={transformMode} space={transformSpace} onDraggingChange={setOrbitEnabled} />
-          {helpers.bounds && selected instanceof THREE.Mesh && <SelectionBox object={selected} />}
+          {helpers.bounds && selected && <SelectionOutline object={selected} />}
         </>
       )}
       <ShadowCatcherObject />
@@ -210,6 +264,43 @@ function SceneContents() {
       </mesh>
     </>
   );
+}
+
+function CreatedRuntimeObjects() {
+  const objects = useSceneStore((state) => state.objects);
+  const created = useMemo(() => Array.from(objects.values()).filter((object) => object.userData.stage3Created), [objects]);
+  return <>{created.map((object) => <primitive key={object.uuid} object={object} />)}</>;
+}
+
+function EditorObjectMarkers() {
+  const cameras = useSceneStore((state) => state.sceneCameras);
+  const objects = useSceneStore((state) => state.objects);
+  const activeView = useSceneStore((state) => state.activeViewportView);
+  const selectedUuid = useSceneStore((state) => state.selectedUuid);
+  return <>
+  {cameras.map(({ uuid }) => {
+    const source = objects.get(uuid);
+    if (!(source instanceof THREE.Camera) || activeView === `camera:${uuid}`) return null;
+    return createPortal(
+      <mesh position={[0, 0, -0.15]} rotation={[Math.PI / 2, 0, 0]} userData={{ stage3EditorMarker: uuid }}>
+        <coneGeometry args={[0.22, 0.4, 4]} />
+        <meshBasicMaterial color={selectedUuid === uuid ? "#ff9d2e" : "#a4b6cf"} wireframe />
+      </mesh>,
+      source,
+    );
+  })}
+  {[...objects.values()].filter((object) => object.userData.stage3Created && !(object instanceof THREE.Mesh) && !(object instanceof THREE.Camera)).map((object) => {
+    const target = getImageTarget(object);
+    const color = selectedUuid === object.uuid ? "#ff9d2e" : "#a4b6cf";
+    return createPortal(
+      <mesh userData={{ stage3EditorMarker: object.uuid }}>
+        {target ? <planeGeometry args={[1, target.height / target.width]} /> : <octahedronGeometry args={[0.16]} />}
+        <meshBasicMaterial color={color} side={THREE.DoubleSide} wireframe toneMapped={false} />
+      </mesh>,
+      object,
+    );
+  })}
+  </>;
 }
 
 function ViewportCameraBridge() {
@@ -227,76 +318,107 @@ function ViewportCameraBridge() {
 
 function ViewportInteractionController() {
   const gl = useThree((state) => state.gl);
+  const scene = useThree((state) => state.scene);
   const camera = useThree((state) => state.camera);
   const objects = useSceneStore((state) => state.objects);
   const previewMode = useSceneStore((state) => state.previewMode);
   const selectObject = useSceneStore((state) => state.selectObject);
   const setHoveredInteractionTagIds = useSceneStore((state) => state.setHoveredInteractionTagIds);
-  const roots = useMemo(() => Array.from(objects.values()).filter((object) => {
-    const assetId = object.userData.glbStudioAssetId;
-    return typeof assetId === "string" && object.parent?.userData.glbStudioAssetId !== assetId;
-  }), [objects]);
+  const roots = useMemo(() => getInteractionRoots(objects), [objects]);
 
   useEffect(() => {
     const element = gl.domElement;
     const raycaster = new THREE.Raycaster();
+    raycaster.params.Line.threshold = 0.09;
     const pointer = new THREE.Vector2();
-    let pointerDown: { x: number; y: number; overGizmo: boolean } | null = null;
+    let pointerDown: { x: number; y: number; id: number; moved: boolean } | null = null;
 
-    const getModelHit = (event: PointerEvent) => {
+    const getSceneHit = (event: PointerEvent) => {
       const bounds = element.getBoundingClientRect();
+      if (!bounds.width || !bounds.height) return null;
       pointer.set(((event.clientX - bounds.left) / bounds.width) * 2 - 1, -((event.clientY - bounds.top) / bounds.height) * 2 + 1);
+      camera.updateWorldMatrix(true, false);
       raycaster.setFromCamera(pointer, camera);
-      const hit = raycaster.intersectObjects(roots, true).find((intersection) => isPickableModelMesh(intersection.object));
+      for (const root of roots) {
+        root.updateWorldMatrix(true, false);
+        root.updateMatrixWorld(true);
+        root.traverseVisible((object) => {
+          if (object instanceof THREE.SkinnedMesh) {
+            object.computeBoundingSphere();
+            if (object.boundingBox) object.computeBoundingBox();
+          }
+        });
+      }
+      const candidates = previewMode ? roots : [...roots, ...scene.children.filter((child) => child.visible && child.userData.stage3LightHelper)];
+      const hit = raycaster.intersectObjects(candidates, true).find(({ object, point, face }) => {
+        const depth = -point.clone().applyMatrix4(camera.matrixWorldInverse).z;
+        if (depth < camera.near || depth > camera.far) return false;
+        if (lightHelperOwner(object)) return isObjectVisible(object);
+        if (!isPickableModelMesh(object)) return false;
+        const material = Array.isArray(object.material) ? object.material[face?.materialIndex ?? 0] : object.material;
+        if (!material?.visible || (material.transparent && material.opacity === 0)) return false;
+        return true;
+      });
       if (!hit) return null;
       return { object: hit.object, root: getModelRoot(hit.object) };
     };
 
     const handlePointerDown = (event: PointerEvent) => {
-      if (event.button !== 0) return;
-      pointerDown = { x: event.clientX, y: event.clientY, overGizmo: transformGizmoPointerActive };
+      if (event.button !== 0 || !event.isPrimary || event.shiftKey) return;
+      pointerDown = { x: event.clientX, y: event.clientY, id: event.pointerId, moved: false };
     };
     const handlePointerUp = (event: PointerEvent) => {
-      if (event.button !== 0 || !pointerDown) return;
+      if (event.button !== 0 || pointerDown?.id !== event.pointerId) return;
       const started = pointerDown;
       pointerDown = null;
-      if (started.overGizmo || transformGizmoPointerActive || previewMode) return;
-      if (Math.hypot(event.clientX - started.x, event.clientY - started.y) > 4) return;
-      const hit = getModelHit(event);
+      if (transformGizmoPointerActive || gl.xr.isPresenting || started.moved) return;
+      if (Math.hypot(event.clientX - started.x, event.clientY - started.y) > 5) return;
+      const hit = getSceneHit(event);
+      if (previewMode) {
+        const state = useSceneStore.getState();
+        if (hit) state.toggleClickedInteractionTags(getInteractionTagIds(hit.object, hit.root, state.interactionTags, "click"));
+        return;
+      }
       if (!hit) {
         selectObject(null);
         return;
       }
-      const target = getEditableSelectionTarget(hit.object, hit.root);
-      if (!useSceneStore.getState().lockedObjects[target.uuid]) selectObject(target.uuid);
+      const state = useSceneStore.getState();
+      const marker = lightHelperOwner(hit.object) ?? hit.object.userData.stage3EditorMarker;
+      const target = typeof marker === "string" ? state.objects.get(marker) : getOutlinerSelectionTarget(hit.object, hit.root, new Set(state.nodes.map((node) => node.uuid)));
+      if (target) selectObject(target.uuid);
     };
     const handlePointerMove = (event: PointerEvent) => {
-      if (!previewMode) return;
-      const hit = getModelHit(event);
+      if (pointerDown?.id === event.pointerId && Math.hypot(event.clientX - pointerDown.x, event.clientY - pointerDown.y) > 5) pointerDown.moved = true;
+      if (!previewMode || gl.xr.isPresenting || !useSceneStore.getState().interactionTags.length) return;
+      const hit = getSceneHit(event);
       if (!hit) {
         setHoveredInteractionTagIds([]);
         return;
       }
-      setHoveredInteractionTagIds(getHoverTagIdsForObject(hit.object, hit.root, useSceneStore.getState().interactionTags));
+      setHoveredInteractionTagIds(getInteractionTagIds(hit.object, hit.root, useSceneStore.getState().interactionTags, "hover"));
     };
-    const handlePointerLeave = () => setHoveredInteractionTagIds([]);
+    const cancelPointer = () => { pointerDown = null; };
+    const handlePointerLeave = () => { cancelPointer(); setHoveredInteractionTagIds([]); };
 
     element.addEventListener("pointerdown", handlePointerDown, { capture: true });
     element.addEventListener("pointerup", handlePointerUp, { capture: true });
     element.addEventListener("pointermove", handlePointerMove, { capture: true });
     element.addEventListener("pointerleave", handlePointerLeave);
+    element.addEventListener("pointercancel", cancelPointer);
     return () => {
       element.removeEventListener("pointerdown", handlePointerDown, { capture: true });
       element.removeEventListener("pointerup", handlePointerUp, { capture: true });
       element.removeEventListener("pointermove", handlePointerMove, { capture: true });
       element.removeEventListener("pointerleave", handlePointerLeave);
+      element.removeEventListener("pointercancel", cancelPointer);
     };
-  }, [camera, gl, previewMode, roots, selectObject, setHoveredInteractionTagIds]);
+  }, [camera, gl, previewMode, roots, scene, selectObject, setHoveredInteractionTagIds]);
 
   return null;
 }
 
-function isPickableModelMesh(object: THREE.Object3D) {
+function isPickableModelMesh(object: THREE.Object3D): object is THREE.Mesh {
   if (!(object instanceof THREE.Mesh) || !isObjectVisible(object)) return false;
   let current: THREE.Object3D | null = object;
   while (current) {
@@ -318,7 +440,7 @@ function isObjectVisible(object: THREE.Object3D) {
 function getModelRoot(object: THREE.Object3D) {
   const assetId = object.userData.glbStudioAssetId;
   let root = object;
-  while (root.parent?.userData.glbStudioAssetId === assetId) root = root.parent as THREE.Object3D;
+  while (typeof assetId === "string" && root.parent?.userData.glbStudioAssetId === assetId) root = root.parent;
   return root;
 }
 
@@ -349,13 +471,30 @@ function ViewportSizeSync() {
 function CameraControlsRig({ selected, enabled }: { selected: THREE.Object3D | null; enabled: boolean }) {
   const controlsRef = useRef<any>(null);
   const camera = useThree((state) => state.camera);
+  const setThree = useThree((state) => state.set);
+  const getThree = useThree((state) => state.get);
   const gl = useThree((state) => state.gl);
-  const size = useThree((state) => state.size);
   const setTransformMode = useSceneStore((state) => state.setTransformMode);
   const setEnvironmentRotation = useSceneStore((state) => state.setEnvironmentRotation);
   const commitHistory = useSceneStore((state) => state.commitHistory);
   const activeViewportView = useSceneStore((state) => state.activeViewportView);
-  const objects = useSceneStore((state) => state.objects);
+  const source = useSceneStore((state) => activeViewportView.startsWith("camera:")
+    ? state.objects.get(activeViewportView.slice("camera:".length))
+    : undefined);
+  const orbitTargets = useRef(new WeakMap<THREE.Camera, THREE.Vector3>());
+  const binding = useRef<{ source: SceneCamera; viewport: SceneCamera; sourceKey: string; syncing: boolean } | null>(null);
+  const sourceLocked = useSceneStore((state) => source ? Boolean(state.lockedObjects[source.uuid]) : false);
+  const wheelHistoryTime = useRef(-Infinity);
+
+  const storeCameraNavigation = useCallback(() => {
+    const pair = binding.current;
+    const state = useSceneStore.getState();
+    if (!pair || pair.syncing || getThree().camera !== pair.viewport || state.previewMode || state.lockedObjects[pair.source.uuid]) return;
+    if (cameraStateKey(pair.source) !== pair.sourceKey) return;
+    writeCameraPose(pair.viewport, pair.source);
+    pair.sourceKey = cameraStateKey(pair.source);
+    if (controlsRef.current) orbitTargets.current.set(pair.source, controlsRef.current.target.clone());
+  }, [getThree]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -386,16 +525,53 @@ function CameraControlsRig({ selected, enabled }: { selected: THREE.Object3D | n
   }, [camera, selected, setTransformMode]);
 
   useEffect(() => {
-    applyViewportView(activeViewportView, camera, controlsRef.current, objects, size);
-  }, [activeViewportView, camera, objects, size]);
+    if (!(source instanceof THREE.PerspectiveCamera || source instanceof THREE.OrthographicCamera)) return;
+    const previousCamera = getThree().camera;
+    if (controlsRef.current?.object === previousCamera) orbitTargets.current.set(previousCamera, controlsRef.current.target.clone());
+    const navigationCamera = source.clone(false);
+    Object.assign(navigationCamera, { manual: true });
+    readCameraPose(source, navigationCamera);
+    const distance = orbitTargets.current.get(source)?.distanceTo(navigationCamera.position)
+      ?? controlsRef.current?.target.distanceTo(previousCamera.position) ?? 3;
+    const target = navigationCamera.position.clone().addScaledVector(
+      navigationCamera.getWorldDirection(new THREE.Vector3()), Math.max(distance, 0.1),
+    );
+    orbitTargets.current.set(navigationCamera, target);
+    binding.current = { source, viewport: navigationCamera, sourceKey: cameraStateKey(source), syncing: true };
+    setThree({ camera: navigationCamera });
+    return () => {
+      binding.current = null;
+      setThree({ camera: previousCamera });
+    };
+  }, [getThree, setThree, source]);
+
+  useEffect(() => {
+    const controls = controlsRef.current;
+    if (!controls || getThree().camera !== camera) return;
+    const target = orbitTargets.current.get(camera);
+    if (target) controls.target.copy(target);
+    if (!activeViewportView.startsWith("camera:")) applyViewportView(activeViewportView, camera, controls);
+    controls.update();
+    if (binding.current?.viewport === camera) binding.current.syncing = false;
+  }, [activeViewportView, camera, getThree]);
 
   useFrame(() => {
     if (controlsRef.current) controlsRef.current.autoRotate = Boolean(camera.userData.stage3AutoRotate);
-    if (!activeViewportView.startsWith("camera:")) return;
-    const source = objects.get(activeViewportView.replace("camera:", ""));
-    if (!(source instanceof THREE.Camera)) return;
-    syncViewportCameraToSceneCamera(camera, source, controlsRef.current, size);
-  });
+    const pair = binding.current;
+    if (!pair || pair.viewport !== camera || pair.syncing) return;
+    const sourceKey = cameraStateKey(pair.source);
+    if (sourceKey === pair.sourceKey) return;
+    pair.syncing = true;
+    const controls = controlsRef.current;
+    const distance = controls?.target.distanceTo(pair.viewport.position) ?? 3;
+    readCameraPose(pair.source, pair.viewport);
+    if (controls) {
+      controls.target.copy(pair.viewport.position).addScaledVector(pair.viewport.getWorldDirection(new THREE.Vector3()), Math.max(distance, 0.1));
+      controls.update();
+    }
+    pair.sourceKey = sourceKey;
+    pair.syncing = false;
+  }, -2);
 
   useEffect(() => {
     const element = gl.domElement;
@@ -409,6 +585,13 @@ function CameraControlsRig({ selected, enabled }: { selected: THREE.Object3D | n
     };
 
     const dollyByPixels = (deltaX: number) => {
+      if (!enabled || sourceLocked) return;
+      if (camera instanceof THREE.OrthographicCamera) {
+        camera.zoom = THREE.MathUtils.clamp(camera.zoom * Math.exp(deltaX * 0.006), 0.01, 100);
+        camera.updateProjectionMatrix();
+        storeCameraNavigation();
+        return;
+      }
       if (!(camera instanceof THREE.PerspectiveCamera)) return;
       const controls = controlsRef.current;
       const target = controls?.target ?? new THREE.Vector3();
@@ -421,12 +604,16 @@ function CameraControlsRig({ selected, enabled }: { selected: THREE.Object3D | n
       camera.position.copy(target).add(direction.normalize().multiplyScalar(nextDistance));
       camera.updateProjectionMatrix();
       controls?.update();
+      storeCameraNavigation();
     };
 
     const handleContextMenu = (event: MouseEvent) => event.preventDefault();
 
     const handleWheel = (event: WheelEvent) => {
       stopOrbitGesture(event);
+      const now = performance.now();
+      if (binding.current && enabled && !sourceLocked && now - wheelHistoryTime.current > 300) commitHistory();
+      wheelHistoryTime.current = now;
       dollyByPixels(-event.deltaY);
     };
 
@@ -440,6 +627,7 @@ function CameraControlsRig({ selected, enabled }: { selected: THREE.Object3D | n
       }
 
       if (event.button === 2) {
+        if (binding.current && enabled && !sourceLocked) commitHistory();
         rightZooming = true;
         stopOrbitGesture(event);
         element.setPointerCapture(event.pointerId);
@@ -483,13 +671,15 @@ function CameraControlsRig({ selected, enabled }: { selected: THREE.Object3D | n
       element.removeEventListener("pointerup", handlePointerUp, { capture: true });
       element.removeEventListener("pointercancel", handlePointerUp, { capture: true });
     };
-  }, [camera, commitHistory, gl, setEnvironmentRotation]);
+  }, [camera, commitHistory, enabled, gl, setEnvironmentRotation, sourceLocked, storeCameraNavigation]);
 
   return (
     <OrbitControls
       ref={controlsRef}
       makeDefault
-      enabled={enabled && !activeViewportView.startsWith("camera:")}
+      enabled={enabled && !sourceLocked}
+      onStart={() => { if (binding.current && !useSceneStore.getState().previewMode) commitHistory(); }}
+      onChange={storeCameraNavigation}
       enableDamping
       dampingFactor={0.08}
       rotateSpeed={0.72}
@@ -746,35 +936,23 @@ function EditableTransformControls({
   }, [commitHistory, onDraggingChange, setAnimationPlaying]);
 
   useEffect(() => {
-    const element = gl.domElement;
-    const markGizmoPointer = () => {
-      if (!transformRef.current?.axis) return;
-      transformGizmoPointerActive = true;
-      requestAnimationFrame(() => {
-        transformGizmoPointerActive = false;
-      });
+    const resetPointer = () => { transformGizmoPointerActive = false; onDraggingChange(true); };
+    gl.domElement.addEventListener("pointercancel", resetPointer);
+    window.addEventListener("blur", resetPointer);
+    return () => {
+      gl.domElement.removeEventListener("pointercancel", resetPointer);
+      window.removeEventListener("blur", resetPointer);
+      resetPointer();
     };
-    element.addEventListener("pointerdown", markGizmoPointer, { capture: true });
-    return () => element.removeEventListener("pointerdown", markGizmoPointer, { capture: true });
-  }, [gl]);
+  }, [gl, onDraggingChange]);
 
   return <TransformControls ref={transformRef} object={object} mode={mode} space={space} size={0.85} onMouseDown={() => { transformGizmoPointerActive = true; }} onMouseUp={() => { transformGizmoPointerActive = false; }} />;
-}
-
-function EmptyStage() {
-  return (
-    <group>
-      <mesh castShadow position={[0, 0.55, 0]}>
-        <boxGeometry args={[1.1, 1.1, 1.1]} />
-        <meshStandardMaterial color="#5f7dff" metalness={0.1} roughness={0.45} />
-      </mesh>
-    </group>
-  );
 }
 
 function LoadedModel({ asset }: { asset: { id: string; name: string; url: string } }) {
   const gl = useThree((state) => state.gl);
   const gltf = useLoader(GLTFLoader, asset.url, (loader) => {
+    loader.register((parser) => new LegacySpecularGlossinessExtension(parser as unknown as LegacyGltfParser));
     const dracoLoader = new DRACOLoader();
     dracoLoader.setDecoderPath("/draco/");
     loader.setDRACOLoader(dracoLoader);
@@ -798,6 +976,7 @@ function LoadedModel({ asset }: { asset: { id: string; name: string; url: string
 
   useEffect(() => {
     assignSourceIdentity(group);
+    imagePreviewClips.set(group, gltf.animations);
     group.traverse((object) => {
       object.userData.glbStudioAssetId = asset.id;
     });
@@ -898,7 +1077,75 @@ function LoadedModel({ asset }: { asset: { id: string; name: string; url: string
   return <primitive object={group} />;
 }
 
-function getHoverTagIdsForObject(object: THREE.Object3D, root: THREE.Object3D, tags: HoverInteractionTag[]) {
+const LEGACY_SPECULAR_GLOSSINESS = "KHR_materials_pbrSpecularGlossiness";
+
+type LegacySpecularGlossinessMaterial = {
+  diffuseFactor?: [number, number, number, number];
+  diffuseTexture?: { index: number; texCoord?: number; extensions?: Record<string, unknown> };
+  glossinessFactor?: number;
+  specularFactor?: [number, number, number];
+};
+
+type LegacyGltfParser = {
+  json: {
+    materials?: Array<{
+      extensions?: Record<string, LegacySpecularGlossinessMaterial>;
+    }>;
+  };
+  associations: Map<object, { materials?: number }>;
+  assignTexture: (
+    materialParams: Record<string, unknown>,
+    mapName: string,
+    textureInfo: { index: number; texCoord?: number; extensions?: Record<string, unknown> },
+    colorSpace?: string,
+  ) => Promise<void>;
+};
+
+class LegacySpecularGlossinessExtension {
+  readonly name = LEGACY_SPECULAR_GLOSSINESS;
+
+  constructor(private readonly parser: LegacyGltfParser) {}
+
+  async afterRoot(result: GLTF) {
+    const materials = new Set<THREE.Material>();
+    result.scenes.forEach((scene) => scene.traverse((object) => {
+      if (!(object instanceof THREE.Mesh)) return;
+      const meshMaterials = Array.isArray(object.material) ? object.material : [object.material];
+      meshMaterials.forEach((material) => materials.add(material));
+    }));
+
+    await Promise.all(Array.from(materials).map(async (material) => {
+      if (!(material instanceof THREE.MeshStandardMaterial)) return;
+      const materialIndex = this.parser.associations.get(material)?.materials;
+      if (materialIndex === undefined) return;
+      const extension = this.parser.json.materials?.[materialIndex]?.extensions?.[LEGACY_SPECULAR_GLOSSINESS];
+      if (!extension) return;
+
+      const diffuse = extension.diffuseFactor ?? [1, 1, 1, 1];
+      material.color.fromArray(diffuse);
+      material.opacity = diffuse[3];
+      material.transparent = material.transparent || diffuse[3] < 1;
+      material.metalness = 0;
+      material.roughness = 1 - (extension.glossinessFactor ?? 1);
+
+      if (extension.diffuseTexture) {
+        const params: Record<string, unknown> = {};
+        await this.parser.assignTexture(params, "map", extension.diffuseTexture, THREE.SRGBColorSpace);
+        material.map = params.map as THREE.Texture;
+      }
+      material.needsUpdate = true;
+    }));
+  }
+}
+
+function getInteractionRoots(objects: ObjectRegistry) {
+  return [...objects.values()].filter((object) => {
+    const assetId = object.userData.glbStudioAssetId;
+    return object.userData.stage3Created || (typeof assetId === "string" && object.parent?.userData.glbStudioAssetId !== assetId);
+  });
+}
+
+function getInteractionTagIds(object: THREE.Object3D, root: THREE.Object3D, tags: HoverInteractionTag[], trigger: HoverInteractionTag["trigger"]) {
   const ancestorIds = new Set<string>();
   let current: THREE.Object3D | null = object;
   while (current) {
@@ -906,7 +1153,7 @@ function getHoverTagIdsForObject(object: THREE.Object3D, root: THREE.Object3D, t
     if (current === root) break;
     current = current.parent;
   }
-  return tags.filter((tag) => tag.trigger === "hover" && tag.objectUuids.some((uuid) => ancestorIds.has(uuid))).map((tag) => tag.id);
+  return tags.filter((tag) => tag.trigger === trigger && tag.objectUuids.some((uuid) => ancestorIds.has(uuid))).map((tag) => tag.id);
 }
 
 type HoverMaterialRecord = {
@@ -918,13 +1165,16 @@ type HoverMaterialRecord = {
 
 function HoverInteractionRuntime() {
   const previewMode = useSceneStore((state) => state.previewMode);
+  const xrActive = useSceneStore((state) => state.xrPreview.status === "active" && state.xrSettings.mode === "vr");
   const hoveredIds = useSceneStore((state) => state.hoveredInteractionTagIds);
+  const clickedIds = useSceneStore((state) => state.clickedInteractionTagIds);
   const tags = useSceneStore((state) => state.interactionTags);
   const objects = useSceneStore((state) => state.objects);
   const materialsRef = useRef<HoverMaterialRecord[]>([]);
   const transformsRef = useRef<Array<{ object: THREE.Object3D; scale: THREE.Vector3 }>>([]);
   const outlinesRef = useRef<THREE.Object3D[]>([]);
-  const activeTags = useMemo(() => tags.filter((tag) => previewMode && hoveredIds.includes(tag.id)), [hoveredIds, previewMode, tags]);
+  const activeTags = useMemo(() => tags.filter((tag) => (previewMode || xrActive)
+    && (tag.trigger === "click" ? clickedIds : hoveredIds).includes(tag.id)), [clickedIds, hoveredIds, previewMode, tags, xrActive]);
 
   useEffect(() => {
     materialsRef.current.forEach(({ material, emissive, emissiveIntensity }) => {
@@ -943,6 +1193,7 @@ function HoverInteractionRuntime() {
       tag.objectUuids.forEach((uuid) => {
         const target = objects.get(uuid);
         if (!target) return;
+        const selectedMaterialIds = tag.materialTargets?.[uuid] ?? null;
         if (tag.effects.scale.enabled && !transformed.has(target)) {
           transformsRef.current.push({ object: target, scale: target.scale.clone() });
           target.scale.multiplyScalar(tag.effects.scale.amount);
@@ -952,7 +1203,10 @@ function HoverInteractionRuntime() {
           if (child.userData.stage3HoverOutline || child.userData.stage3HoverWireframe) return;
           if (!(child instanceof THREE.Mesh)) return;
           const sourceMaterials = Array.isArray(child.material) ? child.material : [child.material];
-          sourceMaterials.forEach((material) => {
+          const affectedMaterialIndexes: number[] = [];
+          sourceMaterials.forEach((material, materialIndex) => {
+            if (selectedMaterialIds && !selectedMaterialIds.includes(`${child.uuid}:${materialIndex}`)) return;
+            affectedMaterialIndexes.push(materialIndex);
             if (!(material instanceof THREE.MeshStandardMaterial)) return;
             const record = meshEffects.get(material) ?? {
               material,
@@ -964,29 +1218,25 @@ function HoverInteractionRuntime() {
             meshEffects.set(material, record);
           });
           const wireframe = tag.effects.wireframe ?? { enabled: false, color: "#7dff93", thickness: 1, style: "solid" as const };
-          if (wireframe.enabled) {
-            const geometry = new THREE.EdgesGeometry(child.geometry);
-            const material = wireframe.style === "dashed"
-              ? new THREE.LineDashedMaterial({ color: wireframe.color, dashSize: 0.12, gapSize: 0.08, linewidth: wireframe.thickness })
-              : new THREE.LineBasicMaterial({ color: wireframe.color, linewidth: wireframe.thickness });
-            const outline = new THREE.LineSegments(geometry, material);
-            outline.userData.stage3HoverWireframe = true;
-            outline.renderOrder = 1;
-            if (outline instanceof THREE.LineSegments && material instanceof THREE.LineDashedMaterial) outline.computeLineDistances();
-            child.add(outline);
-            outlinesRef.current.push(outline);
+          if (wireframe.enabled && affectedMaterialIndexes.length > 0) {
+            const visualMaterials = buildHoverVisualMaterials(sourceMaterials.length, affectedMaterialIndexes, () => createHoverBasicMaterial({
+              color: wireframe.color,
+              wireframe: true,
+              dashed: wireframe.style === "dashed",
+            }));
+            const visual = createHoverMeshVisual(child, visualMaterials);
+            visual.userData.stage3HoverWireframe = true;
+            visual.renderOrder = 1;
+            child.add(visual);
+            outlinesRef.current.push(visual);
           }
-          if (tag.effects.outline.enabled) {
-            const outlineMaterial = tag.effects.outline.style === "dashed"
-              ? new THREE.ShaderMaterial({
-                uniforms: { color: { value: new THREE.Color(tag.effects.outline.color) } },
-                vertexShader: "void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }",
-                fragmentShader: "uniform vec3 color; void main() { if (mod(gl_FragCoord.x + gl_FragCoord.y, 12.0) > 6.0) discard; gl_FragColor = vec4(color, 1.0); }",
-                side: THREE.BackSide,
-                depthWrite: false,
-              })
-              : new THREE.MeshBasicMaterial({ color: tag.effects.outline.color, side: THREE.BackSide, depthWrite: false });
-            const outline = new THREE.Mesh(child.geometry, outlineMaterial);
+          if (tag.effects.outline.enabled && affectedMaterialIndexes.length > 0) {
+            const visualMaterials = buildHoverVisualMaterials(sourceMaterials.length, affectedMaterialIndexes, () => createHoverBasicMaterial({
+              color: tag.effects.outline.color,
+              side: THREE.BackSide,
+              dashed: tag.effects.outline.style === "dashed",
+            }));
+            const outline = createHoverMeshVisual(child, visualMaterials);
             const expansion = 1 + tag.effects.outline.thickness * 0.008;
             outline.scale.setScalar(expansion);
             outline.userData.stage3HoverOutline = true;
@@ -1044,33 +1294,60 @@ function compressHoverIntensity(value: number) {
 function disposeHoverVisual(visual: THREE.Object3D) {
   visual.removeFromParent();
   if (visual instanceof THREE.Mesh || visual instanceof THREE.LineSegments) {
-    if (visual.userData.stage3HoverWireframe) visual.geometry.dispose();
+    if (visual.userData.stage3OwnsGeometry) visual.geometry.dispose();
     const materials = Array.isArray(visual.material) ? visual.material : [visual.material];
     materials.forEach((material) => material.dispose());
   }
 }
 
-function getEditableSelectionTarget(
-  object: THREE.Object3D,
-  root: THREE.Object3D,
-): THREE.Object3D {
-  if ((object.userData.stage3HoverOutline || object.userData.stage3HoverWireframe) && object.parent) return object.parent;
-
-  let current: THREE.Object3D | null = object;
-  while (current && current !== root) {
-    if (
-      current instanceof THREE.Bone ||
-      current.parent instanceof THREE.Bone
-    ) {
-      return root;
-    }
-    current = current.parent;
-  }
-  return object;
+function buildHoverVisualMaterials(count: number, affectedIndexes: number[], createMaterial: () => THREE.Material) {
+  const affected = new Set(affectedIndexes);
+  return Array.from({ length: count }, (_, index) => {
+    if (affected.has(index)) return createMaterial();
+    const hidden = new THREE.MeshBasicMaterial();
+    hidden.visible = false;
+    return hidden;
+  });
 }
 
-function getTransformTarget(object: THREE.Object3D): THREE.Object3D {
-  return object;
+function createHoverBasicMaterial({ color, side = THREE.FrontSide, wireframe = false, dashed = false }: { color: string; side?: THREE.Side; wireframe?: boolean; dashed?: boolean }) {
+  const material = new THREE.MeshBasicMaterial({ color, side, wireframe, depthWrite: false });
+  if (dashed) {
+    material.onBeforeCompile = (shader) => {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        "#include <opaque_fragment>",
+        "if (mod(gl_FragCoord.x + gl_FragCoord.y, 12.0) > 6.0) discard;\n#include <opaque_fragment>",
+      );
+    };
+    material.customProgramCacheKey = () => "stage3-hover-dashed";
+  }
+  return material;
+}
+
+function createHoverMeshVisual(source: THREE.Mesh, materials: THREE.Material[]) {
+  const material = Array.isArray(source.material) ? materials : materials[0];
+  const visual = source instanceof THREE.SkinnedMesh
+    ? new THREE.SkinnedMesh(source.geometry, material)
+    : new THREE.Mesh(source.geometry, material);
+  if (visual instanceof THREE.SkinnedMesh && source instanceof THREE.SkinnedMesh) {
+    visual.bindMode = source.bindMode;
+    visual.bind(source.skeleton, source.bindMatrix);
+  }
+  visual.morphTargetDictionary = source.morphTargetDictionary;
+  visual.morphTargetInfluences = source.morphTargetInfluences;
+  visual.frustumCulled = false;
+  visual.raycast = () => undefined;
+  return visual;
+}
+
+function getOutlinerSelectionTarget(object: THREE.Object3D, root: THREE.Object3D, listedUuids: Set<string>) {
+  let current: THREE.Object3D | null = object;
+  while (current) {
+    if (listedUuids.has(current.uuid)) return current;
+    if (current === root) break;
+    current = current.parent;
+  }
+  return listedUuids.has(root.uuid) ? root : object;
 }
 
 function isLikelyBlenderMaterialPart(object: THREE.Object3D, root: THREE.Object3D): boolean {
@@ -1254,14 +1531,8 @@ function frameObject(camera: THREE.Camera, controls: any, object: THREE.Object3D
   }
 }
 
-function applyViewportView(view: string, camera: THREE.Camera, controls: any, objects: ObjectRegistry, size: { width: number; height: number }) {
+function applyViewportView(view: string, camera: THREE.Camera, controls: any) {
   if (!view || view === "perspective" || !(camera instanceof THREE.PerspectiveCamera)) return;
-
-  if (view.startsWith("camera:")) {
-    const source = objects.get(view.replace("camera:", ""));
-    if (source instanceof THREE.Camera) syncViewportCameraToSceneCamera(camera, source, controls, size);
-    return;
-  }
 
   const target = controls?.target?.clone() ?? new THREE.Vector3();
   const distance = Math.max(camera.position.distanceTo(target), 4);
@@ -1281,32 +1552,6 @@ function applyViewportView(view: string, camera: THREE.Camera, controls: any, ob
   if (view === "top" || view === "bottom") camera.up.set(0, 0, view === "top" ? -1 : 1);
   camera.lookAt(target);
   camera.updateProjectionMatrix();
-  controls?.target.copy(target);
-  controls?.update();
-}
-
-function syncViewportCameraToSceneCamera(
-  viewportCamera: THREE.Camera,
-  sourceCamera: THREE.Camera,
-  controls: any,
-  size: { width: number; height: number },
-) {
-  sourceCamera.updateWorldMatrix(true, false);
-  viewportCamera.position.copy(sourceCamera.getWorldPosition(new THREE.Vector3()));
-  viewportCamera.quaternion.copy(sourceCamera.getWorldQuaternion(new THREE.Quaternion()));
-
-  if (viewportCamera instanceof THREE.PerspectiveCamera && sourceCamera instanceof THREE.PerspectiveCamera) {
-    viewportCamera.fov = sourceCamera.fov;
-    viewportCamera.near = sourceCamera.near;
-    viewportCamera.far = sourceCamera.far;
-    viewportCamera.zoom = sourceCamera.zoom;
-    viewportCamera.aspect = size.width / Math.max(size.height, 1);
-    viewportCamera.updateProjectionMatrix();
-  }
-
-  const target = viewportCamera.position
-    .clone()
-    .add(new THREE.Vector3(0, 0, -1).applyQuaternion(viewportCamera.quaternion).multiplyScalar(10));
   controls?.target.copy(target);
   controls?.update();
 }
@@ -1343,20 +1588,7 @@ function ImportedLightHelpers() {
     (object): object is THREE.Light => object instanceof THREE.Light && typeof object.userData.glbStudioAssetId === "string",
   );
 
-  return <>{lights.map((light) => <ImportedLightHelper key={light.uuid} light={light} />)}</>;
-}
-
-function ImportedLightHelper({ light }: { light: THREE.Light }) {
-  const lightRef = useMemo(() => ({ current: light }), [light]);
-  const type = light instanceof THREE.DirectionalLight
-    ? "directional"
-    : light instanceof THREE.SpotLight
-      ? "spot"
-      : light instanceof THREE.HemisphereLight
-        ? "hemisphere"
-        : "point";
-
-  return <LightHelper light={lightRef} type={type} />;
+  return <>{lights.map((light) => <LightHelper key={light.uuid} light={light} />)}</>;
 }
 
 function ShadowCatcherObject() {
@@ -1372,7 +1604,6 @@ function ShadowCatcherObject() {
     object.userData.runtimeKind = "shadowCatcher";
     return object;
   }, []);
-  const selectObject = useSceneStore((state) => state.selectObject);
   const registerRuntimeObject = useSceneStore((state) => state.registerRuntimeObject);
   const unregisterRuntimeObject = useSceneStore((state) => state.unregisterRuntimeObject);
 
@@ -1399,22 +1630,11 @@ function ShadowCatcherObject() {
     };
   }, [mesh, registerRuntimeObject, unregisterRuntimeObject]);
 
-  return (
-    <primitive
-      object={mesh}
-      onPointerDown={(event: ThreeEvent<PointerEvent>) => {
-        event.stopPropagation();
-        if (transformGizmoPointerActive) return;
-        if (useSceneStore.getState().lockedObjects[mesh.uuid]) return;
-        selectObject(mesh.uuid);
-      }}
-    />
-  );
+  return <primitive object={mesh} />;
 }
 
 function ConfiguredLight({ config, showHelper }: { config: ReturnType<typeof useSceneStore.getState>["lights"][number]; showHelper: boolean }) {
   const lightObject = useMemo(() => createEditableLight(config), [config.id, config.type]);
-  const selectObject = useSceneStore((state) => state.selectObject);
   const registerRuntimeObject = useSceneStore((state) => state.registerRuntimeObject);
   const unregisterRuntimeObject = useSceneStore((state) => state.unregisterRuntimeObject);
   const updateLight = useSceneStore((state) => state.updateLight);
@@ -1436,7 +1656,7 @@ function ConfiguredLight({ config, showHelper }: { config: ReturnType<typeof use
       lightObject,
     );
     return () => unregisterRuntimeObject(config.id);
-  }, [config.id, config.name, lightObject, registerRuntimeObject, unregisterRuntimeObject]);
+  }, [config.id, lightObject, registerRuntimeObject, unregisterRuntimeObject]);
 
   useEffect(() => {
     lightObject.name = config.name;
@@ -1456,43 +1676,23 @@ function ConfiguredLight({ config, showHelper }: { config: ReturnType<typeof use
   }, [config, lightObject]);
 
   useFrame(() => {
-    if (config.type === "ambient" || config.type === "hemisphere") return;
     const position = lightObject.position.toArray() as [number, number, number];
     const rotation = [lightObject.rotation.x, lightObject.rotation.y, lightObject.rotation.z] as [number, number, number];
-    const key = position.map((value) => value.toFixed(4)).join(",");
-    const rotationKey = rotation.map((value) => value.toFixed(4)).join(",");
-    if (key !== lastPosition.current) {
-      lastPosition.current = key;
-      updateLight(config.id, { position });
-    }
+    const key = position.join(",");
+    const rotationKey = rotation.join(",");
+    if (key === lastPosition.current && rotationKey === lastRotation.current) return;
+    lastPosition.current = key;
     if (rotationKey !== lastRotation.current) {
       lastRotation.current = rotationKey;
       const target = updateDirectionalTargetFromRotation(lightObject);
-      updateLight(config.id, { rotation, target });
-    }
+      updateLight(config.id, { position, rotation, ...(target ? { target } : {}) });
+    } else updateLight(config.id, { position });
   });
-
-  const lightRef = useMemo(() => ({ current: lightObject }), [lightObject]);
 
   return (
     <group>
-      <primitive object={lightObject} onPointerDown={(event: ThreeEvent<PointerEvent>) => {
-        event.stopPropagation();
-        if (transformGizmoPointerActive) return;
-        if (useSceneStore.getState().lockedObjects[config.id]) return;
-        selectObject(config.id);
-      }} />
-      {config.type !== "ambient" && config.type !== "hemisphere" && (
-        <mesh position={lightObject.position} onPointerDown={(event) => {
-          event.stopPropagation();
-          if (transformGizmoPointerActive) return;
-          selectObject(config.id);
-        }}>
-          <sphereGeometry args={[0.12, 16, 16]} />
-          <meshBasicMaterial color={config.color} toneMapped={false} />
-        </mesh>
-      )}
-      {showHelper && config.type !== "ambient" && config.type !== "hemisphere" && config.type !== "rect" && <LightHelper light={lightRef} type={config.type} />}
+      <primitive object={lightObject} />
+      {showHelper && <LightHelper light={lightObject} />}
       {"target" in lightObject && <primitive object={(lightObject as THREE.DirectionalLight | THREE.SpotLight).target} />}
     </group>
   );
@@ -1523,55 +1723,63 @@ function createEditableLight(config: ReturnType<typeof useSceneStore.getState>["
     light.penumbra = 0.4;
     return light;
   }
-  if (config.type === "rect") return new THREE.RectAreaLight(config.color, config.intensity, config.width ?? 2, config.height ?? 2);
+  if (config.type === "rect") {
+    RectAreaLightUniformsLib.init();
+    return new THREE.RectAreaLight(config.color, config.intensity, config.width ?? 2, config.height ?? 2);
+  }
 
   const light = new THREE.DirectionalLight(config.color, config.intensity);
   light.shadow.mapSize.set(2048, 2048);
   return light;
 }
 
-function LightHelper({ light, type }: { light: React.RefObject<THREE.Light>; type: string }) {
+function LightHelper({ light }: { light: THREE.Light }) {
   const scene = useThree((state) => state.scene);
+  const selectedUuid = useSceneStore((state) => state.selectedUuid);
+  const helper = useRef<ReturnType<typeof createLightHelper> | null>(null);
   useEffect(() => {
-    if (!light.current) return;
-    const helper =
-      type === "directional"
-        ? new THREE.DirectionalLightHelper(light.current as THREE.DirectionalLight, 0.8)
-      : type === "spot"
-        ? new THREE.SpotLightHelper(light.current as THREE.SpotLight)
-        : type === "hemisphere"
-          ? new THREE.HemisphereLightHelper(light.current as THREE.HemisphereLight, 0.45)
-        : new THREE.PointLightHelper(light.current as THREE.PointLight, 0.35);
-    scene.add(helper);
+    const visual = createLightHelper(light);
+    visual.userData.stage3LightHelper = light.uuid;
+    helper.current = visual;
+    scene.add(visual);
     return () => {
-      scene.remove(helper);
-      helper.dispose?.();
+      scene.remove(visual);
+      visual.dispose();
+      helper.current = null;
     };
-  }, [light, scene, type]);
+  }, [light, scene]);
   useFrame(() => {
-    const helpers = scene.children.filter((child) => child.type.endsWith("Helper"));
-    helpers.forEach((helper) => (helper as THREE.Object3D & { update?: () => void }).update?.());
+    const visual = helper.current;
+    if (!visual) return;
+    visual.visible = isObjectVisible(light);
+    if (!visual.visible) return;
+    light.updateWorldMatrix(true, false);
+    if ("color" in visual) visual.color = selectedUuid === light.uuid ? "#ff9d2e" : undefined;
+    visual.update?.();
+    visual.updateMatrixWorld(true);
   });
   return null;
 }
 
-function SelectionBox({ object }: { object: THREE.Object3D }) {
-  const boxRef = useRef<THREE.BoxHelper | null>(null);
-  const scene = useThree((state) => state.scene);
-  useEffect(() => {
-    const helper = new THREE.BoxHelper(object, "#7df9c2");
-    helper.userData.stage3SelectionHelper = true;
-    helper.raycast = () => undefined;
-    boxRef.current = helper;
-    scene.add(helper);
-    return () => {
-      scene.remove(helper);
-      helper.dispose();
-      boxRef.current = null;
-    };
-  }, [object, scene]);
-  useFrame(() => boxRef.current?.update());
-  return null;
+function SelectionOutline({ object }: { object: THREE.Object3D }) {
+  const meshes = useMemo(() => {
+    const selectedMeshes: THREE.Mesh[] = [];
+    object.traverse((child) => {
+      if (child instanceof THREE.Mesh && !child.userData.stage3EditorMarker && !child.userData.stage3HoverOutline && !child.userData.stage3HoverWireframe) {
+        selectedMeshes.push(child);
+      }
+    });
+    return selectedMeshes;
+  }, [object]);
+
+  return (
+    <>
+      {meshes.map((mesh) => createPortal(
+        <Outlines userData={{ stage3SelectionHelper: true }} color="#ff9d2e" thickness={2.5} angle={0} toneMapped={false} renderOrder={1000} />,
+        mesh,
+      ))}
+    </>
+  );
 }
 
 function getOutlineParentUuid(object: THREE.Object3D, root: THREE.Object3D) {

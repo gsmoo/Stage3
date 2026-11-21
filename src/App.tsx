@@ -1,11 +1,15 @@
 import { BookOpen, Box, Camera, Check, ChevronDown, ChevronRight, Download, Eye, EyeOff, FilePlus2, FileText, FileUp, FolderOpen, Globe2, Grid3X3, ImagePlus, Lightbulb, Link2, Lock, Move3D, Palette, Pause, Play, Plus, Redo2, RefreshCw, Rotate3D, RotateCcw, Scale3D, ScanLine, Settings2, Square, Trash2, Undo2, Unlink, Unlock, X, Zap } from "lucide-react";
-import { ChangeEvent, Component, DragEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChangeEvent, Component, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { SceneCanvas } from "./scene/SceneCanvas";
+import { captureInteractionBindings, type InteractionBindings } from "./scene/interactionBindings";
+import { compileImageTarget, getImageTarget, imageTargetContentRef, resolveImageTargetContent, type ImageTargetData } from "./scene/imageTargets";
+import { captureShadowCatcher, type ShadowCatcherSettings } from "./scene/shadowCatcher";
+import { captureCreatedObjects, createSceneObject, describeCreatedObject, restoreCreatedObjects, type CreatedObjectDocument } from "./scene/createdObjects";
 import { captureModelUpdateSnapshot, DEFAULT_MATERIAL_EFFECT, useSceneStore } from "./state/sceneStore";
 import type { HoverInteractionTag, MaterialEffectConfig, ModelUpdateSnapshot, SavedMaterialEffect, XrSettings } from "./types";
 import { downloadFileAsset, downloadText, downloadUrlAsset, fileToAsset } from "./utils/assets";
-import { buildSceneConfig, buildSceneModule, type ExportIncludeOptions } from "./utils/exportScene";
+import { buildSceneConfig, buildSceneModule, ENVIRONMENT_PRESET_FILES, ENVIRONMENT_PRESET_ROOT, type ExportIncludeOptions } from "./utils/exportScene";
 import { chooseDesktopSceneOpenPath, chooseDesktopSceneSavePath, chooseProjectDirectory, isDesktopApp, openDesktopScene, prepareDesktopProject, saveDesktopScene, type ProjectExportFile, writeDesktopProjectExport } from "./utils/platform";
 import { listen } from "@tauri-apps/api/event";
 import stage3Icon from "../src-tauri/icons/icon.png";
@@ -16,6 +20,7 @@ export function App() {
   const openSavedScene = useSceneStore((state) => state.openSavedScene);
   const [startupView, setStartupView] = useState<"welcome" | "project" | "documentation" | null>("welcome");
   const openingProjectRef = useRef(false);
+  const closeStartup = useCallback(() => setStartupView(null), []);
 
   useEffect(() => {
     if (!isDesktopApp()) return;
@@ -25,28 +30,23 @@ export function App() {
   }, []);
 
   const importDroppedFiles = useCallback((files: FileList) => {
-    const file = Array.from(files).find((item) => item.name.match(/\.(glb|gltf|hdr|exr)$/i));
-    if (!file) return;
-    if (file.name.match(/\.(glb|gltf)$/i)) setModel(fileToAsset(file));
-    if (file.name.match(/\.(hdr|exr)$/i)) setHdri(fileToAsset(file));
+    const dropped = Array.from(files);
+    for (const file of dropped.filter((item) => /\.(glb|gltf)$/i.test(item.name))) setModel(fileToAsset(file));
+    const hdri = dropped.find((item) => /\.(hdr|exr)$/i.test(item.name));
+    if (hdri) setHdri(fileToAsset(hdri));
   }, [setHdri, setModel]);
-
-  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    importDroppedFiles(event.dataTransfer.files);
-  };
 
   const openProjectScene = async () => {
     if (openingProjectRef.current) return;
     if (!isDesktopApp()) {
-      window.alert("Open a Stage3 scene from File > Open… in the desktop app.");
+      document.getElementById("open-scene-document")?.click();
       return;
     }
     openingProjectRef.current = true;
     try {
       const documentPath = await chooseDesktopSceneOpenPath();
       if (!documentPath) return;
-      openSavedScene(parseSceneDocument(await openDesktopScene(documentPath)));
+      openSavedScene(await parseSceneDocument(await openDesktopScene(documentPath)));
       setStartupView(null);
     } catch {
       window.alert("This is not a valid Stage3 document.");
@@ -70,7 +70,7 @@ export function App() {
   }, [importDroppedFiles]);
 
   return (
-    <div className="app-shell" onDragOver={(event) => event.preventDefault()} onDrop={handleDrop}>
+    <div className="app-shell">
       <UndoRedoKeyboard />
       <DeleteSelectionKeyboard />
       {startupView === "welcome" && <WelcomeScreen onNewProject={() => setStartupView("project")} onOpenProject={() => void openProjectScene()} onDocumentation={() => setStartupView("documentation")} />}
@@ -84,11 +84,12 @@ export function App() {
             <span>Three.js scene prep</span>
           </div>
         </div>
-        <Toolbar />
+        <Toolbar onSceneOpened={closeStartup} />
       </header>
       <main className="workspace">
         <SceneTree />
         <section className="viewport-shell">
+          <ViewportCreate />
           <ViewportTools />
           <ViewportCameraMenu />
           <SceneCanvas />
@@ -100,7 +101,7 @@ export function App() {
   );
 }
 
-function Toolbar() {
+function Toolbar({ onSceneOpened }: { onSceneOpened: () => void }) {
   const setModel = useSceneStore((state) => state.setModel);
   const updateModel = useSceneStore((state) => state.updateModel);
   const setHdri = useSceneStore((state) => state.setHdri);
@@ -120,7 +121,7 @@ function Toolbar() {
     <div className="toolbar">
       <PreviewButton />
       <HistoryButtons />
-      <FileMenu hidden />
+      <FileMenu hidden={isDesktopApp()} onSceneOpened={onSceneOpened} />
       <label className="tool-button">
         <FileUp size={16} />
         <span>Import GLB</span>
@@ -147,10 +148,18 @@ function Toolbar() {
 
 function PreviewButton() {
   const previewMode = useSceneStore((state) => state.previewMode);
+  const animation = useSceneStore((state) => state.animation);
   const setPreviewMode = useSceneStore((state) => state.setPreviewMode);
+  const setAnimationPlaying = useSceneStore((state) => state.setAnimationPlaying);
+
+  const togglePreview = () => {
+    const enabled = !previewMode;
+    setPreviewMode(enabled);
+    setAnimationPlaying(Boolean(enabled && animation.autoplay && animation.activeClip));
+  };
 
   return (
-    <button className={`icon-tool-button preview-button ${previewMode ? "active" : ""}`} title={previewMode ? "Stop preview" : "Play preview"} onClick={() => setPreviewMode(!previewMode)}>
+    <button className={`icon-tool-button preview-button ${previewMode ? "active" : ""}`} title={previewMode ? "Stop preview" : "Play preview"} onClick={togglePreview}>
       {previewMode ? <Square size={15} fill="currentColor" /> : <Play size={16} fill="currentColor" />}
     </button>
   );
@@ -178,12 +187,17 @@ type SceneDocument = {
   modelOverrides?: Record<string, ModelUpdateSnapshot>;
   materialEffects?: Record<string, SavedMaterialEffect[]>;
   interactionTags?: HoverInteractionTag[];
+  interactionBindings?: InteractionBindings;
+  createdObjects?: CreatedObjectDocument[];
+  shadowCatcher?: ShadowCatcherSettings;
 };
 
-function parseSceneDocument(content: string) {
+async function parseSceneDocument(content: string) {
   const document = JSON.parse(content) as SceneDocument;
   if ((document.version !== 1 && document.version !== 2) || !Array.isArray(document.models) || !document.environment) throw new Error("Unsupported document");
   return {
+    createdObjects: await restoreCreatedObjects(document.createdObjects ?? []),
+    shadowCatcher: document.shadowCatcher,
     models: document.models.map(savedAssetToAsset),
     hdri: document.hdri ? savedAssetToAsset(document.hdri) : null,
     lights: document.lights,
@@ -204,10 +218,11 @@ function parseSceneDocument(content: string) {
     modelRestoreSnapshots: document.modelOverrides,
     pendingMaterialEffects: document.materialEffects,
     interactionTags: document.interactionTags,
+    interactionBindings: document.interactionBindings,
   };
 }
 
-function FileMenu({ hidden = false }: { hidden?: boolean }) {
+function FileMenu({ hidden = false, onSceneOpened }: { hidden?: boolean; onSceneOpened: () => void }) {
   const state = useSceneStore();
   const openSavedScene = useSceneStore((store) => store.openSavedScene);
   const [open, setOpen] = useState(false);
@@ -217,10 +232,13 @@ function FileMenu({ hidden = false }: { hidden?: boolean }) {
     if (savingRef.current) return;
     savingRef.current = true;
     try {
+    const state = useSceneStore.getState();
     const modelOverrides = await embedModelOverrides(Object.fromEntries(state.models.map((asset) => [asset.id, captureModelUpdateSnapshot(state, asset.id)])));
     const materialEffects = await embedMaterialEffects(buildSavedMaterialEffects(state));
     const document: SceneDocument = {
       version: 2,
+      createdObjects: captureCreatedObjects(state.objects, state.lockedObjects),
+      shadowCatcher: captureShadowCatcher(state.objects.get("shadow-catcher-default")),
       sceneName: state.project.sceneName ?? "main-scene",
       models: await Promise.all(state.models.map(assetToSavedAsset)),
       hdri: state.hdri ? await assetToSavedAsset(state.hdri) : null,
@@ -242,11 +260,12 @@ function FileMenu({ hidden = false }: { hidden?: boolean }) {
         activeViewportView: state.activeViewportView,
         animation: state.animation,
         exportPreferences: state.exportPreferences,
-        xrSettings: { mode: state.xrSettings.mode, imageScale: state.xrSettings.imageScale },
+        xrSettings: { mode: state.xrSettings.mode, imageScale: state.xrSettings.imageScale, activeImageTargetId: state.xrSettings.activeImageTargetId },
       },
       modelOverrides,
       materialEffects,
       interactionTags: state.interactionTags,
+      interactionBindings: { ...state.interactionBindings, ...captureInteractionBindings(state.objects, state.interactionTags) },
     };
     const sceneSlug = toSceneSlug(document.sceneName) || "scene";
     const content = JSON.stringify(document, null, 2);
@@ -262,15 +281,18 @@ function FileMenu({ hidden = false }: { hidden?: boolean }) {
       downloadText(`${sceneSlug}.glbscene`, content);
     }
     setOpen(false);
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : "Could not save the scene.");
     } finally {
       savingRef.current = false;
     }
   };
 
-  const loadSceneContent = (content: string) => {
+  const loadSceneContent = async (content: string) => {
     try {
-      openSavedScene(parseSceneDocument(content));
+      openSavedScene(await parseSceneDocument(content));
       setOpen(false);
+      onSceneOpened();
     } catch {
       window.alert("This is not a valid Stage3 document.");
     }
@@ -291,7 +313,7 @@ function FileMenu({ hidden = false }: { hidden?: boolean }) {
     const documentPath = await chooseDesktopSceneOpenPath();
     if (!documentPath) return;
     try {
-      loadSceneContent(await openDesktopScene(documentPath));
+      await loadSceneContent(await openDesktopScene(documentPath));
     } catch {
       window.alert("This is not a valid Stage3 document.");
     }
@@ -323,7 +345,7 @@ function FileMenu({ hidden = false }: { hidden?: boolean }) {
       unlistenSave?.();
       unlistenOpen?.();
     };
-  }, [state.models, state.hdri, state.lights, state.environmentPreset, state.environmentEnabled, state.backgroundEnabled, state.environmentIntensity, state.backgroundIntensity, state.environmentRotation, state.xrSettings]);
+  }, [openSavedScene, onSceneOpened]);
 
   const sceneInput = <input id="open-scene-document" className="scene-document-input" type="file" accept=".glbscene,application/json" onChange={(event) => void loadScene(event)} />;
 
@@ -338,7 +360,7 @@ function FileMenu({ hidden = false }: { hidden?: boolean }) {
       </button>
       {open && (
         <div className="file-menu-popover">
-          <button disabled={!state.models.length} onClick={() => void saveScene()}>Save scene</button>
+          <button onClick={() => void saveScene()}>Save scene</button>
           <button onClick={() => void openScene()}>Open scene...</button>
         </div>
       )}
@@ -660,6 +682,7 @@ function DeleteSelectionKeyboard() {
       if (event.key !== "Delete" && event.key !== "Backspace") return;
       if (!selectedUuid) return;
       event.preventDefault();
+      useSceneStore.getState().commitHistory();
       deleteObject(selectedUuid);
     };
     window.addEventListener("keydown", handleKeyDown);
@@ -687,6 +710,147 @@ function HistoryButtons() {
   );
 }
 
+function ViewportCreate() {
+  const registerRuntimeObject = useSceneStore((state) => state.registerRuntimeObject);
+  const selectObject = useSceneStore((state) => state.selectObject);
+  const addLight = useSceneStore((state) => state.addLight);
+  const createHoverTag = useSceneStore((state) => state.createHoverInteractionTag);
+  const objects = useSceneStore((state) => state.objects);
+  const [createOpen, setCreateOpen] = useState(false);
+  const imageInput = useRef<HTMLInputElement>(null);
+  const compilingImage = useRef(false);
+  const [imageStatus, setImageStatus] = useState("");
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const keyboard = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setCreateOpen(false);
+      const editing = event.target instanceof HTMLElement && (event.target.isContentEditable || Boolean(event.target.closest("input, textarea, select")));
+      if (event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && !event.repeat && event.key.toLowerCase() === "a" && !editing) {
+        event.preventDefault(); setCreateOpen((value) => !value);
+      }
+    };
+    window.addEventListener("keydown", keyboard);
+    return () => window.removeEventListener("keydown", keyboard);
+  }, []);
+
+  useEffect(() => {
+    if (!createOpen) return;
+    const dismiss = (event: PointerEvent) => {
+      if (event.target instanceof Node && !menuRef.current?.contains(event.target)) setCreateOpen(false);
+    };
+    window.addEventListener("pointerdown", dismiss);
+    return () => window.removeEventListener("pointerdown", dismiss);
+  }, [createOpen]);
+
+  useEffect(() => {
+    if (!isDesktopApp()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen("menu-create", () => setCreateOpen(true)).then((stop) => {
+      if (disposed) stop();
+      else unlisten = stop;
+    });
+    return () => { disposed = true; unlisten?.(); };
+  }, []);
+
+  const createObject = (kind: string, label: string) => {
+    const state = useSceneStore.getState();
+    if (kind === "xr-origin") {
+      const existing = [...state.objects.values()].find((object) => object.userData.stage3CreateKind === kind);
+      if (existing) {
+        selectObject(existing.uuid);
+        setCreateOpen(false);
+        return;
+      }
+    }
+    const object = createSceneObject(kind);
+    if (!object) return;
+    state.commitHistory();
+    const camera = state.viewportCamera;
+    object.name = label;
+    object.userData.stage3Created = true;
+    object.userData.stage3CreateKind = kind;
+    if (object instanceof THREE.Camera) {
+      const usedNames = new Set([...state.objects.values()].map((item) => item.name.toLowerCase()));
+      let index = 1;
+      while (usedNames.has(`camera_${index}`)) index++;
+      object.name = `camera_${index}`;
+      if (camera) {
+        camera.getWorldPosition(object.position);
+        camera.getWorldQuaternion(object.quaternion);
+        object.up.copy(camera.up);
+      }
+      if (camera instanceof THREE.PerspectiveCamera && object instanceof THREE.PerspectiveCamera) {
+        object.fov = camera.fov;
+        object.aspect = camera.aspect;
+        object.zoom = camera.zoom;
+        object.updateProjectionMatrix();
+      }
+    } else if (kind === "xr-origin") {
+      object.position.set(0, 0, 3);
+    } else if (camera) {
+      object.position.copy(camera.getWorldPosition(new THREE.Vector3())).addScaledVector(camera.getWorldDirection(new THREE.Vector3()), 3);
+    }
+    registerRuntimeObject(describeCreatedObject(object), object);
+    selectObject(object.uuid);
+    setCreateOpen(false);
+  };
+
+  const createImageTarget = async (file: File) => {
+    if (compilingImage.current) return;
+    compilingImage.current = true;
+    setCreateOpen(false);
+    setImageStatus("Compiling image target…");
+    const sceneAtStart = useSceneStore.getState().project;
+    try {
+      const data = await compileImageTarget(file, (percent) => setImageStatus(`Compiling image target… ${percent}%`));
+      const state = useSceneStore.getState();
+      if (sceneAtStart !== state.project || state.xrPreview.active) return;
+      const object = createSceneObject("xr-image")!;
+      object.name = file.name.replace(/\.[^.]+$/, "");
+      object.userData = { stage3Created: true, stage3CreateKind: "xr-image", stage3ImageTarget: data };
+      state.commitHistory();
+      state.registerRuntimeObject(describeCreatedObject(object), object);
+      state.updateXrSettings({ mode: "image-target", activeImageTargetId: object.uuid });
+      state.selectObject(object.uuid);
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : "Could not compile image target.");
+    } finally {
+      compilingImage.current = false;
+      setImageStatus("");
+    }
+  };
+  const section = (title: string, entries: Array<[string, string]>, implemented = true) => (
+    <div className="create-section">
+      <strong>{title}</strong>
+      {entries.map(([kind, label]) => <button key={kind} disabled={!implemented} onClick={() => createObject(kind, label)}>{label}</button>)}
+    </div>
+  );
+
+  return (
+      <div className="viewport-create" ref={menuRef}>
+        <input hidden ref={imageInput} type="file" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onChange={(event) => {
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = "";
+          if (file) void createImageTarget(file);
+        }} />
+        <button className={createOpen ? "tool-button active create-trigger" : "tool-button create-trigger"} title="Create (Shift+A)" aria-expanded={createOpen} onClick={() => setCreateOpen((value) => !value)}><Plus size={16} /><span>Create</span></button>
+        {imageStatus && <span className="image-target-progress" role="status">{imageStatus}</span>}
+        {createOpen && <div className="viewport-create-menu">
+          {section("Empty", [["empty", "Empty Object"], ["group", "Group"], ["anchor", "Transform Anchor"]])}
+          {section("Geometry", [["plane", "Plane"], ["box", "Box"], ["sphere", "Sphere"], ["cylinder", "Cylinder"], ["capsule", "Capsule"], ["circle", "Circle"]])}
+          {section("Camera", [["camera-perspective", "Perspective Camera"], ["camera-orthographic", "Orthographic Camera"]])}
+          <div className="create-section"><strong>Light</strong>{(["ambient", "hemisphere", "directional", "point", "spot", "rect"] as const).map((type) => <button key={type} onClick={() => { addLight(type); setCreateOpen(false); }}>{type}</button>)}</div>
+          <div className="create-section"><strong>Environment</strong><button onClick={() => { const shadow = objects.get("shadow-catcher-default"); if (shadow) selectObject(shadow.uuid); setCreateOpen(false); }}>Shadow Catcher</button><button onClick={() => createObject("ground", "Ground Plane")}>Ground Plane</button><button disabled>Reflection Probe</button></div>
+          <div className="create-section"><strong>Interaction</strong><button onClick={() => { createHoverTag(); setCreateOpen(false); }}>Hover Tag</button><button onClick={() => { createHoverTag("click"); setCreateOpen(false); }}>Click Tag</button><button disabled>Proximity</button><button disabled>Hotspot</button></div>
+          <div className="create-section"><strong>XR</strong><button onClick={() => createObject("xr-origin", "VR Origin")}>VR Origin</button><button disabled={Boolean(imageStatus)} onClick={() => imageInput.current?.click()}>Image Target…</button><button disabled>Surface Anchor</button><button disabled>Placement Reticle</button></div>
+          {section("Media", [["media-text", "Text"], ["media-image", "Image Plane"], ["media-video", "Video Plane"], ["media-audio", "Positional Audio"]], false)}
+        </div>}
+      </div>
+  );
+}
+
 function ViewportTools() {
   const mode = useSceneStore((state) => state.transformMode);
   const space = useSceneStore((state) => state.transformSpace);
@@ -694,7 +858,6 @@ function ViewportTools() {
   const setMode = useSceneStore((state) => state.setTransformMode);
   const setSpace = useSceneStore((state) => state.setTransformSpace);
   const toggleHelper = useSceneStore((state) => state.toggleHelper);
-
   return (
     <div className="viewport-tools">
       <button className={mode === "translate" ? "active" : ""} title="Move" onClick={() => setMode("translate")}>
@@ -794,6 +957,25 @@ function SceneTree() {
   const historyVersion = useSceneStore((state) => state.history.version);
   const [contextMenu, setContextMenu] = useState<{ uuid: string; x: number; y: number } | null>(null);
   const [expandedNodeIds, setExpandedNodeIds] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    if (!selectedUuid) return;
+    const nodesByUuid = new Map(nodes.map((node) => [node.uuid, node]));
+    const ancestors: string[] = [];
+    let current = nodesByUuid.get(selectedUuid);
+    while (current?.parentUuid) {
+      ancestors.push(current.parentUuid);
+      current = nodesByUuid.get(current.parentUuid);
+    }
+    if (ancestors.length) {
+      setExpandedNodeIds((expanded) => new Set([...expanded, ...ancestors]));
+    }
+    const revealSelection = window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        document.getElementById(`scene-node-${selectedUuid}`)?.scrollIntoView({ block: "nearest" });
+      });
+    });
+    return () => window.cancelAnimationFrame(revealSelection);
+  }, [nodes, selectedUuid]);
   const sceneStats = useMemo(() => {
     const meshes = Array.from(objects.values()).filter((object): object is THREE.Mesh => object instanceof THREE.Mesh && !object.userData.stage3HoverOutline && !object.userData.stage3HoverWireframe);
     const triangles = meshes.reduce((total, mesh) => {
@@ -840,6 +1022,7 @@ function SceneTree() {
     const expanded = expandedNodeIds.has(node.uuid);
     return <div key={node.uuid}>
       <div
+        id={`scene-node-${node.uuid}`}
         className={`tree-row ${selectedUuid === node.uuid ? "active" : ""} ${lockedObjects[node.uuid] ? "locked" : ""}`}
         style={{ paddingLeft: 8 + level * 14 }}
         role="treeitem"
@@ -910,17 +1093,17 @@ function SceneTree() {
           const roots = assetNodes.filter((node) => !node.parentUuid || !assetNodeUuids.has(node.parentUuid));
           return <div className="tree-asset" key={model.id}><div className="tree-asset-name">{model.name}</div>{roots.map((node) => renderNode(node))}</div>;
         })}
-        {otherRuntimeNodes.map(renderNode)}
+        {otherRuntimeNodes.map((node) => renderNode(node))}
         {runtimeLights.length > 0 && (
           <div className="tree-asset tree-runtime-group">
             <div className="tree-asset-name">Lights</div>
-            {runtimeLights.map(renderNode)}
+            {runtimeLights.map((node) => renderNode(node))}
           </div>
         )}
         {shadowCatchers.length > 0 && (
           <div className="tree-asset tree-runtime-group">
             <div className="tree-asset-name">Shadow catcher</div>
-            {shadowCatchers.map(renderNode)}
+            {shadowCatchers.map((node) => renderNode(node))}
           </div>
         )}
       </div>
@@ -952,6 +1135,13 @@ function Inspector() {
   const objects = useSceneStore((state) => state.objects);
   const object = selectedUuid ? objects.get(selectedUuid) ?? null : null;
   const [activePanel, setActivePanel] = useState<"scene" | "lighting" | "material" | "camera" | "interaction" | "xr">("scene");
+  useEffect(() => {
+    if (!object || !getImageTarget(object)) return;
+    const state = useSceneStore.getState();
+    if (state.xrPreview.active) return;
+    state.updateXrSettings({ mode: "image-target", activeImageTargetId: object.uuid });
+    setActivePanel("xr");
+  }, [object]);
   const tabs = [
     { id: "scene", label: "Scene", icon: Box },
     { id: "lighting", label: "Lighting", icon: Globe2 },
@@ -1003,8 +1193,12 @@ function XrPanel() {
   const stopPreview = useSceneStore((state) => state.xrPreviewStopper);
   const updateSettings = useSceneStore((state) => state.updateXrSettings);
   const setPreview = useSceneStore((state) => state.setXrPreview);
+  const objects = useSceneStore((state) => state.objects);
+  const targets = [...objects.values()].filter((object) => getImageTarget(object));
+  const target = targets.find((object) => object.uuid === settings.activeImageTargetId) ?? targets[0];
+  const targetData = getImageTarget(target);
   const needsTarget = settings.mode === "image-target";
-  const canStart = !needsTarget || Boolean(settings.imageTarget);
+  const canStart = needsTarget ? (targetData ? resolveImageTargetContent(targetData, objects).length > 0 : Boolean(settings.imageTarget)) : Boolean(navigator.xr);
 
   return <div className="global-panel">
     <div className="panel-header"><span>XR</span><small>{preview.status === "active" ? "Preview active" : "Runtime setup"}</small></div>
@@ -1020,12 +1214,20 @@ function XrPanel() {
           </select>
         </label>
         <p className="xr-description">
-          {settings.mode === "vr" && "Immersive WebXR preview for headsets."}
-          {settings.mode === "ar-surface" && "Immersive AR preview with surface hit-testing."}
-          {settings.mode === "image-target" && "MindAR camera tracking for the first target in a .mind database."}
+          {settings.mode === "vr" && "Point a controller at a tagged object and press the trigger. Set the starting position with Create → VR Origin."}
+          {settings.mode === "ar-surface" && "Experimental immersive AR preview. Surface placement is pending."}
+          {settings.mode === "image-target" && "Create a target from an image, assign content and point the camera at the image."}
         </p>
       </fieldset>
-      {needsTarget && <fieldset className="material-fields xr-target-panel">
+      {needsTarget && targets.length > 0 && target && targetData && <>
+        <label className="field"><span>Image target</span>
+          <select value={target.uuid} disabled={preview.active} onChange={(event) => updateSettings({ activeImageTargetId: event.target.value })}>
+            {targets.map((object) => <option key={object.uuid} value={object.uuid}>{object.name}</option>)}
+          </select>
+        </label>
+        <ImageTargetEditor key={target.uuid} target={target} data={targetData} disabled={preview.active} />
+      </>}
+      {needsTarget && !targets.length && <fieldset className="material-fields xr-target-panel">
         <legend>Image target</legend>
         <label className="field">
           <span>MindAR target database</span>
@@ -1039,9 +1241,11 @@ function XrPanel() {
         <NumberSliderField label="Content scale" value={settings.imageScale} min={0.01} sliderMax={2} step={0.01} onChange={(imageScale) => updateSettings({ imageScale })} />
       </fieldset>}
       {preview.error && <div className="panel-error">{preview.error}</div>}
-      <button className="tool-button xr-preview-button" disabled={!canStart} onClick={() => {
+      {!needsTarget && !canStart && <div className="panel-error">WebXR is unavailable here. Use a compatible browser on HTTPS or localhost.</div>}
+      <button className="tool-button xr-preview-button" disabled={!canStart || preview.status === "starting"} onClick={() => {
         if (!preview.active) {
-          setPreview({ active: true, status: "starting", error: null });
+          if (needsTarget) setPreview({ active: true, status: "starting", error: null });
+          else window.dispatchEvent(new Event("stage3:start-webxr"));
           return;
         }
         void Promise.resolve(stopPreview?.()).finally(() => setPreview({ active: false, status: "idle", error: null }));
@@ -1053,10 +1257,53 @@ function XrPanel() {
   </div>;
 }
 
+function ImageTargetEditor({ target, data, disabled }: { target: THREE.Object3D; data: ImageTargetData; disabled: boolean }) {
+  const objects = useSceneStore((state) => state.objects);
+  const nodes = useSceneStore((state) => state.nodes);
+  const updateTarget = useSceneStore((state) => state.updateImageTarget);
+  const assigned = resolveImageTargetContent(data, objects);
+  const options = nodes.flatMap((node) => {
+    const object = objects.get(node.uuid);
+    if (!object || getImageTarget(object) || node.isCamera || node.isLight || node.runtimeKind || object instanceof THREE.Bone) return [];
+    let hasMesh = false;
+    object.traverse((child) => { if (child instanceof THREE.Mesh && !child.userData.stage3EditorMarker) hasMesh = true; });
+    return hasMesh && !assigned.includes(object) ? [{ uuid: node.uuid, name: node.name }] : [];
+  });
+  return <fieldset className="material-fields xr-target-panel" disabled={disabled}>
+    <legend>Target image</legend>
+    <img className="image-target-thumbnail" src={data.thumbnail} alt={data.imageName} />
+    <div className="asset-chip">{data.imageName}</div>
+    <label className="field"><span>Add scene content</span>
+      <select value="" onChange={(event) => {
+        const object = objects.get(event.currentTarget.value);
+        if (object) updateTarget(target.uuid, { ...data, content: [...data.content, imageTargetContentRef(object)] });
+      }}>
+        <option value="">Choose an object…</option>
+        {options.map((option) => <option key={option.uuid} value={option.uuid}>{option.name}</option>)}
+      </select>
+    </label>
+    {data.content.map((ref, index) => {
+      const [object] = resolveImageTargetContent({ ...data, content: [ref] }, objects);
+      return <div className="interaction-object" key={ref.uuid}>
+        <span>{object?.name || (object ? object.type : "Missing object")}</span>
+        <button className="icon-tool-button" title="Remove content" onClick={() => updateTarget(target.uuid, { ...data, content: data.content.filter((_, i) => i !== index) })}><X size={14} /></button>
+      </div>;
+    })}
+    <NumberSliderField label="Content scale" value={data.scale} min={0.01} sliderMax={2} step={0.01} onChange={(scale) => updateTarget(target.uuid, { ...data, scale })} />
+    <button className="secondary-button" onClick={() => downloadUrlAsset(`${toSceneSlug(target.name) || "image-target"}.mind`, data.mindData)}><Download size={15} /> Download .mind</button>
+  </fieldset>;
+}
+
 function CameraPanel() {
   const activeView = useSceneStore((state) => state.activeViewportView);
   const cameras = useSceneStore((state) => state.sceneCameras);
-  const camera = useSceneStore((state) => state.viewportCamera);
+  const camera = useSceneStore((state) => {
+    const viewCamera = state.objects.get(state.activeViewportView.slice("camera:".length));
+    const selected = state.selectedUuid ? state.objects.get(state.selectedUuid) : undefined;
+    if (viewCamera instanceof THREE.PerspectiveCamera || viewCamera instanceof THREE.OrthographicCamera) return viewCamera;
+    if (selected instanceof THREE.PerspectiveCamera || selected instanceof THREE.OrthographicCamera) return selected;
+    return state.viewportCamera;
+  });
   const setActiveView = useSceneStore((state) => state.setActiveViewportView);
   const commitHistory = useSceneStore((state) => state.commitHistory);
   const [, refresh] = useState(0);
@@ -1078,7 +1325,40 @@ function CameraPanel() {
     refresh((value) => value + 1);
   };
 
-  return <div className="global-panel"><div className="panel-header"><span>Camera</span></div><div className="inspector-content"><section className="fx-section"><label className="field"><span>View</span><select value={activeView} onChange={(event) => setActiveView(event.target.value)}>{options.map(([value, label]) => <option key={value} value={value}>{label}</option>)}{cameras.map((camera) => <option key={camera.uuid} value={`camera:${camera.uuid}`}>{camera.name}</option>)}</select></label>{perspective && <NumberSliderField label="Field of view" value={camera.fov} min={10} sliderMax={100} step={1} onChange={updatePerspectiveFov} />}{orthographic && <NumberSliderField label="Zoom" value={camera.zoom} min={0.1} sliderMax={10} step={0.05} onChange={updateOrthoZoom} />}<label className="toggle-row"><input type="checkbox" checked={Boolean(camera?.userData.stage3AutoRotate)} onChange={(event) => { if (!camera) return; commitHistory(); camera.userData.stage3AutoRotate = event.target.checked; refresh((value) => value + 1); }} /><span>Auto-rotate</span></label><div className="fx-muted">Select an imported camera or a standard editor view.</div></section></div></div>;
+  return (
+    <div className="global-panel">
+      <div className="panel-header"><span>Camera</span></div>
+      <div className="inspector-content">
+        <section className="fx-section">
+          <label className="field">
+            <span>View</span>
+            <select value={activeView} onChange={(event) => setActiveView(event.target.value)}>
+              {options.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              {cameras.map(({ uuid, name }) => <option key={uuid} value={`camera:${uuid}`}>{name}</option>)}
+            </select>
+          </label>
+          {camera?.name && <div className="section-title"><span>{camera.name}</span></div>}
+          {perspective && <NumberSliderField label="Field of view" value={camera.fov} min={10} sliderMax={100} step={1} onChange={updatePerspectiveFov} />}
+          {orthographic && <NumberSliderField label="Zoom" value={camera.zoom} min={0.1} sliderMax={10} step={0.05} onChange={updateOrthoZoom} />}
+          {camera && <fieldset className="field-grid" key={camera.uuid}>
+            <legend>Clipping</legend>
+            <label><span>Near</span><input type="number" min="0.001" step="0.01" defaultValue={camera.near} onFocus={commitHistory} onBlur={(event) => {
+              const value = event.currentTarget.valueAsNumber;
+              if (Number.isFinite(value) && value > 0 && value < camera.far) camera.near = value;
+              event.currentTarget.value = String(camera.near);
+              camera.updateProjectionMatrix();
+            }} /></label>
+            <label><span>Far</span><input type="number" step="1" defaultValue={camera.far} onFocus={commitHistory} onBlur={(event) => {
+              const value = event.currentTarget.valueAsNumber;
+              if (Number.isFinite(value) && value > camera.near) camera.far = value;
+              event.currentTarget.value = String(camera.far);
+              camera.updateProjectionMatrix();
+            }} /></label>
+          </fieldset>}
+        </section>
+      </div>
+    </div>
+  );
 }
 
 function InteractionPanel() {
@@ -1100,7 +1380,10 @@ function InteractionPanel() {
         <span>Interaction</span>
         <div className="interaction-create">
           <button className="icon-tool-button" title="Create interaction tag" onClick={() => setCreateOpen((open) => !open)}><Plus size={16} /></button>
-          {createOpen && <div className="interaction-create-menu"><button onClick={() => { commitHistory(); createHoverTag(); setCreateOpen(false); }}><Zap size={14} />Hover</button></div>}
+          {createOpen && <div className="interaction-create-menu">
+            <button onClick={() => { commitHistory(); createHoverTag(); setCreateOpen(false); }}><Zap size={14} />Hover</button>
+            <button onClick={() => { commitHistory(); createHoverTag("click"); setCreateOpen(false); }}><Zap size={14} />Click / XR Select</button>
+          </div>}
         </div>
       </div>
       <div className="interaction-content">
@@ -1116,7 +1399,7 @@ function InteractionPanel() {
               <input value={tag.name} onFocus={commitHistory} onChange={(event) => updateTag(tag.id, { name: event.target.value })} aria-label="Tag name" />
               <button className="icon-tool-button" title="Delete tag" onClick={() => { commitHistory(); deleteTag(tag.id); }}><Trash2 size={14} /></button>
             </div>
-            <div className="interaction-trigger">Hover</div>
+            <div className="interaction-trigger">{tag.trigger === "click" ? "Click / XR Select · Toggle" : "Hover"}</div>
             <label className="toggle-row"><input type="checkbox" checked={tag.effects.pulse.enabled} onChange={(event) => { commitHistory(); updateEffects({ pulse: { ...tag.effects.pulse, enabled: event.target.checked } }); }} /><span>Pulse</span></label>
             {tag.effects.pulse.enabled && <>
               <label className="field"><span>Colour</span><input type="color" value={tag.effects.pulse.color} onFocus={commitHistory} onChange={(event) => updateEffects({ pulse: { ...tag.effects.pulse, color: event.target.value } })} /></label>
@@ -1133,13 +1416,51 @@ function InteractionPanel() {
             {wireframe.enabled && <><label className="field"><span>Colour</span><input type="color" value={wireframe.color} onFocus={commitHistory} onChange={(event) => updateEffects({ wireframe: { ...wireframe, color: event.target.value } })} /></label><NumberSliderField label="Thickness" value={wireframe.thickness} min={1} sliderMax={12} step={1} onChange={(thickness) => updateEffects({ wireframe: { ...wireframe, thickness } })} /><label className="field"><span>Style</span><select value={wireframe.style} onFocus={commitHistory} onChange={(event) => updateEffects({ wireframe: { ...wireframe, style: event.target.value as "solid" | "dashed" } })}><option value="solid">Solid</option><option value="dashed">Dashed</option></select></label></>}
             <div className="interaction-assignment">
               <div className="section-title"><span>Objects ({assignedObjects.length})</span>{selectedObject && <button className="icon-tool-button" title={selectedAssigned ? "Remove selected object" : "Add selected object"} onClick={() => { commitHistory(); selectedAssigned ? removeObject(tag.id, selectedObject.uuid) : assignObject(tag.id, selectedObject.uuid); }}>{selectedAssigned ? <X size={14} /> : <Plus size={14} />}</button>}</div>
-              {assignedObjects.map((object) => <div className="interaction-object" key={object.uuid}><span>{object.name || object.type}</span><button className="icon-tool-button" title="Remove object" onClick={() => { commitHistory(); removeObject(tag.id, object.uuid); }}><X size={13} /></button></div>)}
+              {assignedObjects.map((object) => {
+                const materials = getHoverMaterialOptions(object);
+                const selectedMaterials = tag.materialTargets?.[object.uuid] ?? materials.map((material) => material.id);
+                return <div className="interaction-object-group" key={object.uuid}>
+                  <div className="interaction-object"><span>{object.name || object.type}</span><button className="icon-tool-button" title="Remove object" onClick={() => { commitHistory(); removeObject(tag.id, object.uuid); }}><X size={13} /></button></div>
+                  {materials.length > 0 && <div className="interaction-materials">
+                    <span className="fx-muted">Affected materials</span>
+                    {materials.map((material) => <label className="toggle-row compact" key={material.id}>
+                      <input
+                        type="checkbox"
+                        checked={selectedMaterials.includes(material.id)}
+                        onChange={(event) => {
+                          commitHistory();
+                          const next = event.target.checked
+                            ? [...new Set([...selectedMaterials, material.id])]
+                            : selectedMaterials.filter((id) => id !== material.id);
+                          updateTag(tag.id, { materialTargets: { ...(tag.materialTargets ?? {}), [object.uuid]: next } });
+                        }}
+                      />
+                      <span>{material.label}</span>
+                    </label>)}
+                  </div>}
+                </div>;
+              })}
             </div>
           </section>;
         })}
       </div>
     </div>
   );
+}
+
+function getHoverMaterialOptions(object: THREE.Object3D) {
+  const options: Array<{ id: string; label: string }> = [];
+  object.traverse((child) => {
+    if (!(child instanceof THREE.Mesh) || child.userData.stage3HoverOutline || child.userData.stage3HoverWireframe) return;
+    const materials = Array.isArray(child.material) ? child.material : [child.material];
+    materials.forEach((material, index) => {
+      options.push({
+        id: `${child.uuid}:${index}`,
+        label: material.name || (materials.length > 1 ? `${child.name || "Mesh"} · Material ${index + 1}` : child.name || "Material"),
+      });
+    });
+  });
+  return options;
 }
 
 function ObjectInspector({ object, mode = "scene" }: { object: THREE.Object3D; mode?: "scene" | "material" }) {
@@ -1184,7 +1505,7 @@ function ObjectInspector({ object, mode = "scene" }: { object: THREE.Object3D; m
           />
         </label>
         {!isShadowCatcher && (
-          <button className="icon-tool-button inspector-delete" title="Delete selected object" onClick={() => deleteObject(object.uuid)}>
+          <button className="icon-tool-button inspector-delete" title="Delete selected object" onClick={() => { commitHistory(); deleteObject(object.uuid); }}>
             <Trash2 size={15} />
           </button>
         )}
@@ -1229,6 +1550,7 @@ function ObjectInspector({ object, mode = "scene" }: { object: THREE.Object3D; m
         <input type="checkbox" defaultChecked={object.visible} onChange={(event) => {
           commitHistory();
           object.visible = event.target.checked;
+          if (object instanceof THREE.Light) useSceneStore.getState().updateLight(object.uuid, { visible: object.visible });
         }} />
         <span>Visible</span>
       </label>}
@@ -1818,6 +2140,7 @@ function EnvironmentPanel() {
 
 function LightsPanel() {
   const lights = useSceneStore((state) => state.lights);
+  const selectedUuid = useSceneStore((state) => state.selectedUuid);
   const addLight = useSceneStore((state) => state.addLight);
   const updateLight = useSceneStore((state) => state.updateLight);
   const removeLight = useSceneStore((state) => state.removeLight);
@@ -1844,7 +2167,7 @@ function LightsPanel() {
         </select>
       </div>
       {lights.map((light) => (
-        <details key={light.id} className="light-card">
+        <details key={light.id} className="light-card" open={selectedUuid === light.id ? true : undefined}>
           <summary>{light.name}</summary>
           <label className="field">
             <span>Name</span>
@@ -1866,7 +2189,7 @@ function LightsPanel() {
             step={0.1}
             onChange={(value) => updateLight(light.id, { intensity: value })}
           />
-          {light.type !== "ambient" && light.type !== "hemisphere" && (
+          {(
             <fieldset className="field-grid">
               <legend>Position</legend>
               {light.position.map((value, index) => (
@@ -1899,13 +2222,13 @@ function LightsPanel() {
             }} />
             <span>Visible</span>
           </label>
-          <label className="toggle-row">
+          {(["directional", "point", "spot"].includes(light.type)) && <label className="toggle-row">
             <input type="checkbox" checked={light.castShadow} onChange={(event) => {
               commitHistory();
               updateLight(light.id, { castShadow: event.target.checked });
             }} />
             <span>Cast shadow</span>
-          </label>
+          </label>}
           <button className="secondary-button" onClick={() => {
             commitHistory();
             removeLight(light.id);
@@ -1920,6 +2243,7 @@ function AnimationBar() {
   const animation = useSceneStore((state) => state.animation);
   const setActiveClip = useSceneStore((state) => state.setActiveClip);
   const setAnimationPlaying = useSceneStore((state) => state.setAnimationPlaying);
+  const setAnimationAutoplay = useSceneStore((state) => state.setAnimationAutoplay);
   const setAnimationLoop = useSceneStore((state) => state.setAnimationLoop);
   const setAnimationSpeed = useSceneStore((state) => state.setAnimationSpeed);
   const setAnimationTime = useSceneStore((state) => state.setAnimationTime);
@@ -1945,6 +2269,10 @@ function AnimationBar() {
         <input type="checkbox" checked={animation.loop} onChange={(event) => setAnimationLoop(event.target.checked)} />
         <span>Loop</span>
       </label>
+      <label className="toggle-row compact" title="Start this clip automatically in preview and in the exported scene">
+        <input type="checkbox" checked={animation.autoplay} disabled={!animation.activeClip} onChange={(event) => setAnimationAutoplay(event.target.checked)} />
+        <span>Autoplay</span>
+      </label>
       <input className="timeline" type="range" min={0} max={Math.max(animation.duration, 0.01)} step={0.01} value={animation.time} onChange={(event) => setAnimationTime(Number(event.target.value))} />
       <span className="timecode">{round(animation.time)} / {round(animation.duration)}s</span>
       <label className="speed-control">
@@ -1957,7 +2285,7 @@ function AnimationBar() {
 
 function ExportButton() {
   const state = useSceneStore();
-  const canExport = Boolean(state.model);
+  const canExport = Boolean(state.model) || [...state.objects.values()].some((object) => object.userData.stage3Created);
   const [exportOpen, setExportOpen] = useState(false);
 
   useEffect(() => {
@@ -1969,7 +2297,7 @@ function ExportButton() {
 
   return (
     <div className="export-menu">
-      <button className="tool-button" disabled={!canExport} title={canExport ? "Export scene" : "Import a GLB first"} onClick={() => setExportOpen(true)}>
+      <button className="tool-button" disabled={!canExport} title={canExport ? "Export scene" : "Create or import an object first"} onClick={() => setExportOpen(true)}>
         <Download size={16} />
         <span>Export</span>
       </button>
@@ -1981,12 +2309,12 @@ function ExportButton() {
 const DEFAULT_EXPORT_OPTIONS: ExportIncludeOptions = {
   sceneScript: true,
   config: true,
-  model: false,
+  model: true,
   lights: true,
   cameras: true,
-  hdri: false,
-  textures: false,
-  videos: false,
+  hdri: true,
+  textures: true,
+  videos: true,
   animations: true,
 };
 
@@ -1994,8 +2322,10 @@ function ExportModal({ onClose }: { onClose: () => void }) {
   const state = useSceneStore();
   const preferences = state.exportPreferences;
   const [include, setInclude] = useState<ExportIncludeOptions>(DEFAULT_EXPORT_OPTIONS);
-  const canWriteToProject = isDesktopApp() && Boolean(state.project.rootPath);
-  const [mode, setMode] = useState<"download" | "project">(canWriteToProject ? "project" : "download");
+  const desktopExportAvailable = isDesktopApp();
+  const [exportRootPath, setExportRootPath] = useState(state.project.rootPath ?? "");
+  const canWriteToProject = desktopExportAvailable && Boolean(exportRootPath);
+  const [mode, setMode] = useState<"download" | "project">(desktopExportAvailable ? "project" : "download");
   const [exporting, setExporting] = useState(false);
   const textureAssets = useMemo(() => collectTextureAssets(state.objects), [state.objects]);
   const videoAssets = useMemo(() => collectVideoAssets(state.materialEffects), [state.materialEffects]);
@@ -2005,22 +2335,32 @@ function ExportModal({ onClose }: { onClose: () => void }) {
     setInclude((current) => ({ ...current, [key]: value }));
   };
 
+  const chooseExportRepository = async () => {
+    const selected = await chooseProjectDirectory();
+    if (typeof selected === "string") setExportRootPath(selected);
+  };
+
   const runExport = async () => {
     if (mode === "download") {
       if (include.config) downloadText("scene.config.json", JSON.stringify(config, null, 2));
       if (include.sceneScript) downloadText(getFilename(preferences.sceneScriptPath, "createPreparedScene.js"), buildSceneModule(config, preferences.runtimeBaseUrl), "text/javascript");
       if (include.model) state.models.forEach((model) => downloadFileAsset(model));
       if (include.hdri && state.hdri) downloadFileAsset(state.hdri);
+      if (!state.hdri && config.assets.presetHdri && config.assets.hdri) downloadUrlAsset(getFilename(config.assets.hdri, "environment.hdr"), ENVIRONMENT_PRESET_ROOT + ENVIRONMENT_PRESET_FILES[state.environmentPreset]);
       if (include.textures) textureAssets.forEach((asset) => downloadUrlAsset(asset.name, asset.url));
       if (include.videos) videoAssets.forEach((asset) => downloadUrlAsset(asset.name, asset.url));
+      for (const target of config.imageTargets) {
+        const data = getImageTarget(state.objects.get(target.id));
+        if (data) downloadUrlAsset(getFilename(target.database, "image-target.mind"), data.mindData);
+      }
       onClose();
       return;
     }
-    if (!state.project.rootPath) return;
+    if (!exportRootPath) return;
     setExporting(true);
     try {
       const files = await buildProjectExportFiles(state, include, config, textureAssets, videoAssets);
-      const written = await writeDesktopProjectExport(state.project.rootPath, files);
+      const written = await writeDesktopProjectExport(exportRootPath, files);
       window.alert(`Exported ${written.length} files to the project.`);
       onClose();
     } catch (error) {
@@ -2050,10 +2390,20 @@ function ExportModal({ onClose }: { onClose: () => void }) {
               <input type="radio" checked={mode === "download"} onChange={() => setMode("download")} />
               <span>Download files</span>
             </label>
-            <label className={`toggle-row ${canWriteToProject ? "" : "disabled"}`}>
-              <input type="radio" checked={mode === "project"} disabled={!canWriteToProject} onChange={() => setMode("project")} />
+            <label className={`toggle-row ${desktopExportAvailable ? "" : "disabled"}`}>
+              <input type="radio" checked={mode === "project"} disabled={!desktopExportAvailable} onChange={() => setMode("project")} />
               <span>Write to project paths</span>
             </label>
+            {mode === "project" && (
+              <div className="export-path-row">
+                <span>Repository</span>
+                <code>{exportRootPath || "No repository selected"}</code>
+                <button className="secondary-button" type="button" onClick={() => void chooseExportRepository()}>
+                  <FolderOpen size={15} />
+                  <span>Choose…</span>
+                </button>
+              </div>
+            )}
           </fieldset>
 
           <fieldset className="export-section">
@@ -2079,7 +2429,7 @@ function ExportModal({ onClose }: { onClose: () => void }) {
             <ExportCheckbox label="Model file" checked={include.model} onChange={(value) => updateInclude("model", value)} />
             <ExportCheckbox label="Lights" checked={include.lights} onChange={(value) => updateInclude("lights", value)} />
             <ExportCheckbox label="Cameras" checked={include.cameras} onChange={(value) => updateInclude("cameras", value)} />
-            <ExportCheckbox label="HDRI file" checked={include.hdri} disabled={!state.hdri} onChange={(value) => updateInclude("hdri", value)} />
+            <ExportCheckbox label={state.hdri ? "HDRI file" : "Environment preset HDRI"} checked={include.hdri} disabled={!state.hdri && !ENVIRONMENT_PRESET_FILES[state.environmentPreset]} onChange={(value) => updateInclude("hdri", value)} />
             <ExportCheckbox label={`Textures (${textureAssets.length})`} checked={include.textures} disabled={textureAssets.length === 0} onChange={(value) => updateInclude("textures", value)} />
             <ExportCheckbox label={`Videos (${videoAssets.length})`} checked={include.videos} disabled={videoAssets.length === 0} onChange={(value) => updateInclude("videos", value)} />
             <ExportCheckbox label="Animations" checked={include.animations} disabled={state.animation.clips.length === 0} onChange={(value) => updateInclude("animations", value)} />
@@ -2088,7 +2438,7 @@ function ExportModal({ onClose }: { onClose: () => void }) {
 
         <div className="modal-actions">
           <button className="secondary-button" onClick={onClose}>Cancel</button>
-          <button className="tool-button" disabled={exporting} onClick={() => void runExport()}>
+          <button className="tool-button" disabled={exporting || (mode === "project" && !canWriteToProject)} onClick={() => void runExport()}>
             <Download size={16} />
             <span>{exporting ? "Writing…" : "Export"}</span>
           </button>
@@ -2166,10 +2516,27 @@ async function buildProjectExportFiles(
 
   if (include.sceneScript) await addText(scriptPath, buildSceneModule(config, state.exportPreferences.runtimeBaseUrl));
   if (include.config) await addText(scriptPath.replace(/\.[^.]+$/, ".config.json"), JSON.stringify(config, null, 2));
-  if (include.model) await Promise.all(state.models.map((model) => addBlob(`${assetsFolder}/models/${model.name}`, model.file)));
+  if (include.model) {
+    await Promise.all(state.models.map((model) => addBlob(`${assetsFolder}/models/${model.name}`, model.file)));
+    const decoderAssets = [
+      ["/draco/draco_decoder.js", "decoders/draco/draco_decoder.js"],
+      ["/draco/draco_decoder.wasm", "decoders/draco/draco_decoder.wasm"],
+      ["/draco/draco_wasm_wrapper.js", "decoders/draco/draco_wasm_wrapper.js"],
+      ["/basis/basis_transcoder.js", "decoders/basis/basis_transcoder.js"],
+      ["/basis/basis_transcoder.wasm", "decoders/basis/basis_transcoder.wasm"],
+    ] as const;
+    await Promise.all(decoderAssets.map(async ([source, destination]) => addBlob(`${assetsFolder}/${destination}`, await urlToBlob(source))));
+  }
   if (include.hdri && state.hdri) await addBlob(`${assetsFolder}/hdri/${state.hdri.name}`, state.hdri.file);
+  if (!state.hdri && config.assets.presetHdri && config.assets.hdri) {
+    await addBlob(`${assetsFolder}/${config.assets.hdri}`, await urlToBlob(ENVIRONMENT_PRESET_ROOT + ENVIRONMENT_PRESET_FILES[state.environmentPreset]));
+  }
   if (include.textures) await Promise.all(textureAssets.map(async (asset) => addBlob(`${assetsFolder}/textures/${asset.name}`, await urlToBlob(asset.url))));
   if (include.videos) await Promise.all(videoAssets.map(async (asset) => addBlob(`${assetsFolder}/videos/${asset.name}`, await urlToBlob(asset.url))));
+  for (const target of config.imageTargets) {
+    const data = getImageTarget(state.objects.get(target.id));
+    if (data) await addBlob(`${assetsFolder}/${target.database}`, await urlToBlob(data.mindData));
+  }
   return files;
 }
 

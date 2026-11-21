@@ -52,6 +52,7 @@ export type AnimationState = {
   clips: string[];
   activeClip: string | null;
   playing: boolean;
+  autoplay: boolean;
   loop: boolean;
   speed: number;
   duration: number;
@@ -69,6 +70,7 @@ export type XrMode = "vr" | "ar-surface" | "image-target";
 export type XrSettings = {
   mode: XrMode;
   imageTarget: UploadedAsset | null;
+  activeImageTargetId?: string;
   imageScale: number;
 };
 
@@ -113,6 +115,7 @@ export type ModelUpdateSnapshot = {
   }>;
   animation: {
     activeClip: string | null;
+    autoplay: boolean;
     loop: boolean;
     speed: number;
   };
@@ -147,8 +150,9 @@ export type SavedMaterialEffect = {
 export type HoverInteractionTag = {
   id: string;
   name: string;
-  trigger: "hover";
+  trigger: "hover" | "click";
   objectUuids: string[];
+  materialTargets?: Record<string, string[]>;
   effects: {
     pulse: { enabled: boolean; color: string; intensity: number; speed: number };
     lighting: { enabled: boolean; color: string; intensity: number };
