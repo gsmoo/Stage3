@@ -1,0 +1,39 @@
+<!doctype html><html><head><title>Stage3 UI checks</title></head><body><div id="root"></div><pre id="test-result" style="display:none">RUNNING</pre>
+<script type="module">
+import React from 'react';
+import {createRoot} from 'react-dom/client';
+import {App} from '../src/App.tsx';
+import '../src/styles.css';
+import {useSceneStore} from '../src/state/sceneStore.ts';
+import {createSceneObject,describeCreatedObject} from '../src/scene/createdObjects.ts';
+import {newFxEffect} from '../src/scene/fxCatalog.js';
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const check=(condition,message)=>{if(!condition)throw new Error(message)};
+try {
+  const state=()=>useSceneStore.getState();
+  useSceneStore.setState({environmentEnabled:false,backgroundEnabled:false});
+  state().addLight('directional');
+  const object=createSceneObject('sphere');object.name='FX test sphere';object.userData.stage3Created=true;object.position.y=.5;
+  state().registerRuntimeObject(describeCreatedObject(object),object);
+  state().setFx({enabled:true,effects:[newFxEffect('unreal-bloom')]});
+  createRoot(document.getElementById('root')).render(React.createElement(React.StrictMode,null,React.createElement(App)));
+  for(let i=0;i<40&&!document.querySelector('[role="tablist"]');i++)await sleep(100);
+  document.querySelector('.startup-screen').style.display='none';
+  const tab=name=>[...document.querySelectorAll('[role="tab"]')].find(e=>e.textContent===name);
+  tab('Lighting').click();await sleep(200);
+  const link=[...document.querySelectorAll('label')].find(e=>e.textContent.includes('Rotate with directional light'));
+  check(link,'HDRI link checkbox missing');link.querySelector('input').click();await sleep(100);
+  check(state().environmentDirectionalId,'HDRI directional not assigned');
+  state().setEnvironmentRotation(Math.PI/2);await sleep(100);
+  check(Math.abs(state().environmentRotation-Math.PI/2)<1e-6,'HDRI rotation not updated');
+  tab('FX').click();await sleep(200);
+  check(document.querySelector('.fx-card'),'FX effect card missing');
+  const add=[...document.querySelectorAll('button')].find(e=>e.textContent==='+ Add effect');add.click();await sleep(200);
+  check(state().fx.effects.length===2,'FX add failed');
+  const remove=[...document.querySelectorAll('button')].find(e=>e.textContent==='Remove');remove.click();await sleep(200);
+  check(state().fx.effects.length===1,'FX remove failed');
+  check(!state().fxError,'FX runtime error: '+state().fxError);
+  check(document.querySelector('canvas')?.width>0,'Viewport missing');
+  document.getElementById('test-result').textContent='PASS';document.title='PASS';
+}catch(error){document.getElementById('test-result').textContent='FAIL '+error.stack;document.title='FAIL';}
+</script></body></html>

@@ -2,6 +2,11 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
 export default defineConfig({
+  server: {
+    watch: {
+      ignored: ["**/src-tauri/target/**", "**/.stage3/**"],
+    },
+  },
   optimizeDeps: {
     exclude: ["mind-ar", "mind-ar/dist/mindar-image-three.prod.js"],
   },

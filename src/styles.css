@@ -494,7 +494,7 @@ button {
 
 .panel-tabs {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   grid-template-rows: repeat(2, 40px);
   height: 80px;
   border-bottom: 1px solid #353535;
@@ -1445,3 +1445,13 @@ input[type="range"] {
     box-shadow: -18px 0 30px rgba(0, 0, 0, 0.25);
   }
 }
+.fx-card { border: 1px solid #343942; border-radius: 6px; padding: 9px; margin-top: 8px; }
+.fx-card summary { cursor: pointer; margin-bottom: 8px; }
+.fx-card summary .toggle-row { display: inline-flex; }
+.fx-actions { display: flex; gap: 5px; flex-wrap: wrap; margin: 8px 0; }
+.fx-actions button { padding: 4px 8px; color: inherit; background: #252a33; border: 1px solid #434955; border-radius: 4px; cursor: pointer; }
+.fx-actions button:disabled { opacity: .35; cursor: default; }
+.fx-vector { display: flex; gap: 4px; min-width: 0; }
+.fx-vector input { width: 0; flex: 1; min-width: 0; }
+.fx-note { font-size: 12px; line-height: 1.5; opacity: .7; }
+.fx-error { color: #ffb49e; font-size: 12px; white-space: pre-wrap; }

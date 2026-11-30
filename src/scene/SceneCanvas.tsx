@@ -1,11 +1,14 @@
 import { Bounds, Grid, Html, OrbitControls, Outlines, TransformControls, useEnvironment } from "@react-three/drei";
 import { Canvas, createPortal, useFrame, useThree } from "@react-three/fiber";
 import type React from "react";
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { cameraStateKey, readCameraPose, writeCameraPose, type SceneCamera } from "./cameraNavigation";
 import { createLightHelper, lightHelperOwner } from "./lightHelpers";
 import { createWebXRRuntime } from "./webXRRuntime.js";
+import { FxRenderer } from "./FxRenderer";
+import { createDirectionalShadowFitter } from "./directionalShadows.js";
+import { visibleModelBounds } from "./renderQuality.js";
 import { getImageTarget } from "./imageTargets";
 import { buildImageTargetPreview, imagePreviewClips } from "./imageTargetPreview";
 import { RectAreaLightUniformsLib } from "three/examples/jsm/lights/RectAreaLightUniformsLib.js";
@@ -32,6 +35,8 @@ export function SceneCanvas() {
       >
         <color attach="background" args={["#17191f"]} />
         <SceneContents />
+        <DirectionalShadowCoverage />
+        <FxRenderer />
         <WebXrPreviewRuntime />
       </Canvas>
       <MindArImageTargetPreview />
@@ -228,7 +233,7 @@ function SceneContents() {
       <ViewportSizeSync />
       <ViewportInteractionController />
       <CameraControlsRig selected={selected} enabled={orbitEnabled} />
-      {helpers.grid && !previewMode && <Grid args={[40, 40]} cellColor="#3f4555" sectionColor="#6d7486" fadeDistance={1000} fadeStrength={0} />}
+      {helpers.grid && !previewMode && <Grid userData={{ stage3EditorMarker: 'grid' }} args={[40, 40]} cellColor="#3f4555" sectionColor="#6d7486" fadeDistance={1000} fadeStrength={0} />}
       {helpers.axes && !previewMode && <axesHelper args={[2.5]} />}
       <Suspense fallback={<EnvironmentLoadFallback />}>
         {(environmentEnabled || backgroundEnabled) &&
@@ -257,11 +262,6 @@ function SceneContents() {
           {helpers.bounds && selected && <SelectionOutline object={selected} />}
         </>
       )}
-      <ShadowCatcherObject />
-      <mesh rotation={[-Math.PI / 2, 0, 0]}>
-        <planeGeometry args={[40, 40]} />
-        <meshBasicMaterial transparent opacity={0} depthWrite={false} />
-      </mesh>
     </>
   );
 }
@@ -469,6 +469,9 @@ function ViewportSizeSync() {
 }
 
 function CameraControlsRig({ selected, enabled }: { selected: THREE.Object3D | null; enabled: boolean }) {
+  const depthFit = useMemo(() => ({
+    bounds: new THREE.Box3(), corner: new THREE.Vector3(), elapsed: Infinity,
+  }), []);
   const controlsRef = useRef<any>(null);
   const camera = useThree((state) => state.camera);
   const setThree = useThree((state) => state.set);
@@ -572,6 +575,34 @@ function CameraControlsRig({ selected, enabled }: { selected: THREE.Object3D | n
     pair.sourceKey = sourceKey;
     pair.syncing = false;
   }, -2);
+
+  useFrame(({ scene, gl }, delta) => {
+    if (!(camera instanceof THREE.PerspectiveCamera) || source || gl.xr.isPresenting) return;
+    depthFit.elapsed += delta;
+    if (depthFit.elapsed >= .2) {
+      visibleModelBounds(THREE, scene, depthFit.bounds);
+      depthFit.elapsed = 0;
+    }
+    const { bounds, corner } = depthFit;
+    if (bounds.isEmpty()) return;
+    camera.updateMatrixWorld();
+    let nearest = Infinity, farthest = 0;
+    for (let i = 0; i < 8; i++) {
+      corner.set(i & 1 ? bounds.max.x : bounds.min.x, i & 2 ? bounds.max.y : bounds.min.y,
+        i & 4 ? bounds.max.z : bounds.min.z).applyMatrix4(camera.matrixWorldInverse);
+      nearest = Math.min(nearest, -corner.z);
+      farthest = Math.max(farthest, -corner.z);
+    }
+    const orbitDistance = controlsRef.current?.target.distanceTo(camera.position) ?? 0;
+    const closeRange = Math.max(.001, Math.min(.05, orbitDistance / 500));
+    const near = Math.max(closeRange, nearest * .5);
+    const far = Math.max(50, farthest * 1.5);
+    if (camera.near !== near || camera.far !== far) {
+      camera.near = near;
+      camera.far = far;
+      camera.updateProjectionMatrix();
+    }
+  });
 
   useEffect(() => {
     const element = gl.domElement;
@@ -729,30 +760,25 @@ function HdriEnvironment({
   backgroundIntensity: number;
   rotation: number;
 }) {
-  const gl = useThree((state) => state.gl);
   const scene = useThree((state) => state.scene);
   const texture = useLoader(asset.name.toLowerCase().endsWith(".exr") ? EXRLoader : RGBELoader, asset.url);
 
   useEffect(() => {
     texture.mapping = THREE.EquirectangularReflectionMapping;
 
-    const pmrem = new THREE.PMREMGenerator(gl);
-    const environmentMap = pmrem.fromEquirectangular(texture).texture;
-
-    scene.environment = environmentEnabled ? environmentMap : null;
+    // Three.js caches the PMREM conversion for equirectangular environment maps.
+    scene.environment = environmentEnabled ? texture : null;
     scene.background = backgroundEnabled ? texture : null;
     scene.environmentIntensity = intensity;
     scene.backgroundIntensity = backgroundIntensity;
 
     return () => {
-      if (scene.environment === environmentMap) scene.environment = null;
+      if (scene.environment === texture) scene.environment = null;
       if (scene.background === texture) scene.background = null;
-      environmentMap.dispose();
-      pmrem.dispose();
     };
-  }, [backgroundEnabled, backgroundIntensity, environmentEnabled, gl, intensity, scene, texture]);
+  }, [backgroundEnabled, backgroundIntensity, environmentEnabled, intensity, scene, texture]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     scene.environmentRotation.set(0, rotation, 0);
     scene.backgroundRotation.set(0, rotation, 0);
   }, [rotation, scene]);
@@ -789,7 +815,7 @@ function PresetEnvironment({
     };
   }, [backgroundEnabled, backgroundIntensity, environmentEnabled, intensity, scene, texture]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     scene.environmentRotation.set(0, rotation, 0);
     scene.backgroundRotation.set(0, rotation, 0);
   }, [rotation, scene]);
@@ -979,6 +1005,11 @@ function LoadedModel({ asset }: { asset: { id: string; name: string; url: string
     imagePreviewClips.set(group, gltf.animations);
     group.traverse((object) => {
       object.userData.glbStudioAssetId = asset.id;
+      if (object instanceof THREE.Mesh && !object.userData.stage3ShadowDefaultsApplied) {
+        object.castShadow = true;
+        object.receiveShadow = true;
+        object.userData.stage3ShadowDefaultsApplied = true;
+      }
     });
     const state = useSceneStore.getState();
     const updateSnapshot = state.modelRestoreSnapshots[asset.id] ?? state.modelUpdateSnapshot;
@@ -991,10 +1022,6 @@ function LoadedModel({ asset }: { asset: { id: string; name: string; url: string
       const isMeshPayload = isLikelyBlenderMeshPayload(object, group);
       registry.set(object.uuid, object);
       if (isMaterialPart || isMeshPayload) {
-        if (object instanceof THREE.Mesh) {
-          object.castShadow = true;
-          object.receiveShadow = true;
-        }
         return;
       }
       nodes.push({
@@ -1010,10 +1037,6 @@ function LoadedModel({ asset }: { asset: { id: string; name: string; url: string
         isCamera: object instanceof THREE.Camera,
         isLight: object instanceof THREE.Light,
       });
-      if (object instanceof THREE.Mesh) {
-        object.castShadow = true;
-        object.receiveShadow = true;
-      }
     });
     setSceneObjects(asset.id, nodes, registry);
     setAnimationClips(gltf.animations.map((clip) => clip.name || `Clip ${clip.uuid}`));
@@ -1452,6 +1475,8 @@ function applyModelUpdateSnapshot(root: THREE.Object3D, snapshot: ModelUpdateSna
       material.transparent = materialSnapshot.transparent;
       material.envMapIntensity = materialSnapshot.envMapIntensity;
       material.wireframe = materialSnapshot.wireframe;
+      material.polygonOffsetUnits = materialSnapshot.depthOffset ?? 0;
+      material.polygonOffset = material.polygonOffsetUnits !== 0;
       if (materialSnapshot.uvTiling) {
         material.userData.glbStudioUvTiling = materialSnapshot.uvTiling;
         [material.map, material.roughnessMap, material.metalnessMap, material.normalMap, material.aoMap, material.emissiveMap]
@@ -1591,46 +1616,14 @@ function ImportedLightHelpers() {
   return <>{lights.map((light) => <LightHelper key={light.uuid} light={light} />)}</>;
 }
 
-function ShadowCatcherObject() {
-  const mesh = useMemo(() => {
-    const geometry = new THREE.PlaneGeometry(40, 40);
-    const material = new THREE.ShadowMaterial({ color: "#000000", transparent: true, opacity: 0.18 });
-    const object = new THREE.Mesh(geometry, material);
-    object.uuid = "shadow-catcher-default";
-    object.name = "Shadow catcher";
-    object.position.set(0, -0.012, 0);
-    object.rotation.set(-Math.PI / 2, 0, 0);
-    object.receiveShadow = true;
-    object.userData.runtimeKind = "shadowCatcher";
-    return object;
-  }, []);
-  const registerRuntimeObject = useSceneStore((state) => state.registerRuntimeObject);
-  const unregisterRuntimeObject = useSceneStore((state) => state.unregisterRuntimeObject);
-
-  useEffect(() => {
-    registerRuntimeObject(
-      {
-        uuid: mesh.uuid,
-        name: mesh.name,
-        type: "ShadowCatcher",
-        depth: 0,
-        visible: mesh.visible,
-        isMesh: true,
-        isCamera: false,
-        isLight: false,
-        runtimeKind: "shadowCatcher",
-      },
-      mesh,
-    );
-    return () => {
-      unregisterRuntimeObject(mesh.uuid);
-      mesh.geometry.dispose();
-      if (Array.isArray(mesh.material)) mesh.material.forEach((material) => material.dispose());
-      else mesh.material.dispose();
-    };
-  }, [mesh, registerRuntimeObject, unregisterRuntimeObject]);
-
-  return <primitive object={mesh} />;
+function DirectionalShadowCoverage() {
+  const scene = useThree((state) => state.scene);
+  const quality = useSceneStore(state => state.renderSettings);
+  const fitter = useMemo(() => createDirectionalShadowFitter(THREE, scene), [scene]);
+  useEffect(() => () => fitter.dispose(), [fitter]);
+  useEffect(() => fitter.update(Infinity, quality), [fitter, quality]);
+  useFrame((_, delta) => fitter.update(delta, quality));
+  return null;
 }
 
 function ConfiguredLight({ config, showHelper }: { config: ReturnType<typeof useSceneStore.getState>["lights"][number]; showHelper: boolean }) {
@@ -1658,7 +1651,7 @@ function ConfiguredLight({ config, showHelper }: { config: ReturnType<typeof use
     return () => unregisterRuntimeObject(config.id);
   }, [config.id, lightObject, registerRuntimeObject, unregisterRuntimeObject]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     lightObject.name = config.name;
     lightObject.visible = config.visible;
     lightObject.color.set(config.color);

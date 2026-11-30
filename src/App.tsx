@@ -2,9 +2,12 @@ import { BookOpen, Box, Camera, Check, ChevronDown, ChevronRight, Download, Eye,
 import { ChangeEvent, Component, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { SceneCanvas } from "./scene/SceneCanvas";
+import { FxPanel } from "./scene/FxPanel";
+import type { FxSettings } from "./scene/fxTypes";
+import type { RenderSettings } from './scene/renderQuality.js';
 import { captureInteractionBindings, type InteractionBindings } from "./scene/interactionBindings";
 import { compileImageTarget, getImageTarget, imageTargetContentRef, resolveImageTargetContent, type ImageTargetData } from "./scene/imageTargets";
-import { captureShadowCatcher, type ShadowCatcherSettings } from "./scene/shadowCatcher";
+import type { ShadowCatcherSettings } from "./scene/shadowCatcher";
 import { captureCreatedObjects, createSceneObject, describeCreatedObject, restoreCreatedObjects, type CreatedObjectDocument } from "./scene/createdObjects";
 import { captureModelUpdateSnapshot, DEFAULT_MATERIAL_EFFECT, useSceneStore } from "./state/sceneStore";
 import type { HoverInteractionTag, MaterialEffectConfig, ModelUpdateSnapshot, SavedMaterialEffect, XrSettings } from "./types";
@@ -190,6 +193,9 @@ type SceneDocument = {
   interactionBindings?: InteractionBindings;
   createdObjects?: CreatedObjectDocument[];
   shadowCatcher?: ShadowCatcherSettings;
+  fx?: FxSettings;
+  renderSettings?: RenderSettings;
+  environmentDirectionalId?: string | null;
 };
 
 async function parseSceneDocument(content: string) {
@@ -198,6 +204,9 @@ async function parseSceneDocument(content: string) {
   return {
     createdObjects: await restoreCreatedObjects(document.createdObjects ?? []),
     shadowCatcher: document.shadowCatcher,
+    fx: document.fx,
+    renderSettings: document.renderSettings,
+    environmentDirectionalId: document.environmentDirectionalId,
     models: document.models.map(savedAssetToAsset),
     hdri: document.hdri ? savedAssetToAsset(document.hdri) : null,
     lights: document.lights,
@@ -237,8 +246,10 @@ function FileMenu({ hidden = false, onSceneOpened }: { hidden?: boolean; onScene
     const materialEffects = await embedMaterialEffects(buildSavedMaterialEffects(state));
     const document: SceneDocument = {
       version: 2,
+      fx: state.fx,
+      renderSettings: state.renderSettings,
+      environmentDirectionalId: state.environmentDirectionalId,
       createdObjects: captureCreatedObjects(state.objects, state.lockedObjects),
-      shadowCatcher: captureShadowCatcher(state.objects.get("shadow-catcher-default")),
       sceneName: state.project.sceneName ?? "main-scene",
       models: await Promise.all(state.models.map(assetToSavedAsset)),
       hdri: state.hdri ? await assetToSavedAsset(state.hdri) : null,
@@ -787,6 +798,8 @@ function ViewportCreate() {
         object.zoom = camera.zoom;
         object.updateProjectionMatrix();
       }
+    } else if (kind === "shadow-catcher") {
+      // Keep the receiving plane on the ground, rather than in front of the camera.
     } else if (kind === "xr-origin") {
       object.position.set(0, 0, 3);
     } else if (camera) {
@@ -842,7 +855,7 @@ function ViewportCreate() {
           {section("Geometry", [["plane", "Plane"], ["box", "Box"], ["sphere", "Sphere"], ["cylinder", "Cylinder"], ["capsule", "Capsule"], ["circle", "Circle"]])}
           {section("Camera", [["camera-perspective", "Perspective Camera"], ["camera-orthographic", "Orthographic Camera"]])}
           <div className="create-section"><strong>Light</strong>{(["ambient", "hemisphere", "directional", "point", "spot", "rect"] as const).map((type) => <button key={type} onClick={() => { addLight(type); setCreateOpen(false); }}>{type}</button>)}</div>
-          <div className="create-section"><strong>Environment</strong><button onClick={() => { const shadow = objects.get("shadow-catcher-default"); if (shadow) selectObject(shadow.uuid); setCreateOpen(false); }}>Shadow Catcher</button><button onClick={() => createObject("ground", "Ground Plane")}>Ground Plane</button><button disabled>Reflection Probe</button></div>
+          <div className="create-section"><strong>Environment</strong><button onClick={() => createObject("shadow-catcher", "Shadow catcher")}>Shadow Catcher</button><button onClick={() => createObject("ground", "Ground Plane")}>Ground Plane</button><button disabled>Reflection Probe</button></div>
           <div className="create-section"><strong>Interaction</strong><button onClick={() => { createHoverTag(); setCreateOpen(false); }}>Hover Tag</button><button onClick={() => { createHoverTag("click"); setCreateOpen(false); }}>Click Tag</button><button disabled>Proximity</button><button disabled>Hotspot</button></div>
           <div className="create-section"><strong>XR</strong><button onClick={() => createObject("xr-origin", "VR Origin")}>VR Origin</button><button disabled={Boolean(imageStatus)} onClick={() => imageInput.current?.click()}>Image Target…</button><button disabled>Surface Anchor</button><button disabled>Placement Reticle</button></div>
           {section("Media", [["media-text", "Text"], ["media-image", "Image Plane"], ["media-video", "Video Plane"], ["media-audio", "Positional Audio"]], false)}
@@ -1134,7 +1147,7 @@ function Inspector() {
   const selectedUuid = useSceneStore((state) => state.selectedUuid);
   const objects = useSceneStore((state) => state.objects);
   const object = selectedUuid ? objects.get(selectedUuid) ?? null : null;
-  const [activePanel, setActivePanel] = useState<"scene" | "lighting" | "material" | "camera" | "interaction" | "xr">("scene");
+  const [activePanel, setActivePanel] = useState<"scene" | "lighting" | "material" | "camera" | "interaction" | "xr" | "fx">("scene");
   useEffect(() => {
     if (!object || !getImageTarget(object)) return;
     const state = useSceneStore.getState();
@@ -1149,6 +1162,7 @@ function Inspector() {
     { id: "camera", label: "Camera", icon: Camera },
     { id: "interaction", label: "Interaction", icon: Zap },
     { id: "xr", label: "XR", icon: ScanLine },
+    { id: "fx", label: "FX", icon: Zap },
   ] as const;
 
   return (
@@ -1171,6 +1185,7 @@ function Inspector() {
       {activePanel === "camera" && <CameraPanel />}
       {activePanel === "interaction" && <InteractionPanel />}
       {activePanel === "xr" && <XrPanel />}
+      {activePanel === "fx" && <FxPanel />}
     </aside>
   );
 }
@@ -1180,7 +1195,28 @@ function SceneEmptyPanel() {
 }
 
 function LightingPanel() {
-  return <div className="global-panel"><div className="panel-header"><span>Lighting</span></div><div className="global-scroll"><EnvironmentPanel /><LightsPanel /></div></div>;
+  return <div className="global-panel"><div className="panel-header"><span>Lighting</span></div><div className="global-scroll"><RenderQualityPanel /><EnvironmentPanel /><LightsPanel /></div></div>;
+}
+
+function RenderQualityPanel() {
+  const quality = useSceneStore(state => state.renderSettings);
+  const setQuality = useSceneStore(state => state.setRenderSettings);
+  const commitHistory = useSceneStore(state => state.commitHistory);
+  return <section className="inspector-content">
+    <div className="section-title"><span>Rendering</span></div>
+    <button className="tool-button" onClick={() => { commitHistory(); useSceneStore.getState().applyBalancedLighting(); }}>Apply balanced lighting</button>
+    <small>Uses HDRI + one sun. Other lights and FX are kept, but switched off. Undo restores your setup.</small>
+    <NumberSliderField label="Exposure" value={quality.exposure} min={.05} sliderMax={3} step={.05} onChange={exposure => setQuality({ exposure })} />
+    <label className="field"><span>Color response</span><select value={quality.toneMapping} onFocus={commitHistory} onChange={e => setQuality({ toneMapping: e.target.value as RenderSettings['toneMapping'] })}><option value="aces">ACES · cinematic</option><option value="agx">AgX · soft highlights</option><option value="neutral">Neutral · faithful colors</option><option value="linear">Linear</option></select></label>
+    <label className="field"><span>Shadow quality</span><select value={quality.shadowResolution} onFocus={commitHistory} onChange={e=>setQuality({shadowResolution:Number(e.target.value)})}><option value="1024">Performance</option><option value="2048">Balanced</option><option value="4096">High</option></select></label>
+    <NumberSliderField label="Shadow softness" value={quality.shadowSoftness} min={0} sliderMax={5} step={.1} onChange={shadowSoftness=>setQuality({shadowSoftness})} />
+    <label className="toggle-row"><input type="checkbox" checked={quality.ambientOcclusion} onChange={e=>{commitHistory();setQuality({ambientOcclusion:e.target.checked});}} /><span>Contact shading (AO)</span></label>
+    {quality.ambientOcclusion && <>
+      <NumberSliderField label="AO strength" value={quality.aoIntensity} min={0} sliderMax={1} step={.05} onChange={aoIntensity=>setQuality({aoIntensity})} />
+      <NumberSliderField label="AO radius (% scene)" value={quality.aoRadius*100} min={.01} sliderMax={2} step={.01} onChange={radius=>setQuality({aoRadius:radius/100})} />
+    </>}
+    <details><summary>Shadow correction</summary><NumberSliderField label="Surface offset" value={quality.shadowNormalBias} min={0} sliderMax={2} step={.05} onChange={shadowNormalBias=>setQuality({shadowNormalBias})} /></details>
+  </section>;
 }
 
 function MaterialPanel({ object }: { object: THREE.Object3D | null }) {
@@ -1504,11 +1540,9 @@ function ObjectInspector({ object, mode = "scene" }: { object: THREE.Object3D; m
             }}
           />
         </label>
-        {!isShadowCatcher && (
           <button className="icon-tool-button inspector-delete" title="Delete selected object" onClick={() => { commitHistory(); deleteObject(object.uuid); }}>
             <Trash2 size={15} />
           </button>
-        )}
         <VectorFields title="Position" object={object.position} step={0.05} />
         <EulerFields object={object.rotation} />
         <VectorFields title="Scale" object={object.scale} step={0.05} />
@@ -1804,6 +1838,15 @@ function MaterialFields({ material }: { material: THREE.MeshStandardMaterial }) 
         <RangeField label="Opacity" value={material.opacity} onChange={(value) => { material.opacity = value; material.transparent = value < 1; }} />
         <RangeField label="Environment intensity" value={material.envMapIntensity} max={3} onChange={(value) => (material.envMapIntensity = value)} />
         <label className="toggle-row"><input type="checkbox" defaultChecked={material.wireframe} onChange={(event) => { commitHistory(); material.wireframe = event.target.checked; }} /><span>Wireframe</span></label>
+        <label className="field"><span>Depth offset (negative brings forward)</span>
+          <input type="number" min={-64} max={64} step={1} defaultValue={material.polygonOffset ? material.polygonOffsetUnits : 0}
+            onFocus={commitHistory} onChange={(event) => {
+              const offset = event.target.valueAsNumber;
+              if (!Number.isFinite(offset)) return;
+              material.polygonOffsetUnits = THREE.MathUtils.clamp(offset, -64, 64);
+              material.polygonOffset = material.polygonOffsetUnits !== 0;
+            }} />
+        </label>
       </MaterialChannel>
       {material instanceof THREE.MeshPhysicalMaterial && <>
         <MaterialChannel title="Clearcoat">
@@ -2081,6 +2124,12 @@ function NumberSliderField({
 }
 
 function EnvironmentPanel() {
+  const rotation = useSceneStore(state => state.environmentRotation);
+  const setRotation = useSceneStore(state => state.setEnvironmentRotation);
+  const linkedDirectional = useSceneStore(state => state.environmentDirectionalId);
+  const setLinkedDirectional = useSceneStore(state => state.setEnvironmentDirectionalId);
+  const lights = useSceneStore(state => state.lights);
+  const directionals = lights.filter(light => light.type === 'directional');
   const preset = useSceneStore((state) => state.environmentPreset);
   const hdri = useSceneStore((state) => state.hdri);
   const environmentEnabled = useSceneStore((state) => state.environmentEnabled);
@@ -2127,6 +2176,10 @@ function EnvironmentPanel() {
       </label>
       <NumberSliderField label="HDRI light intensity" value={environmentIntensity} min={0} sliderMax={4} step={0.05} onChange={setEnvironmentIntensity} />
       <NumberSliderField label="HDRI background intensity" value={backgroundIntensity} min={0} sliderMax={4} step={0.05} onChange={setBackgroundIntensity} />
+      <NumberSliderField label="HDRI rotation (degrees)" value={THREE.MathUtils.radToDeg(rotation)} min={-360} sliderMax={360} step={1} onChange={value => setRotation(THREE.MathUtils.degToRad(value))} />
+      <label className="toggle-row"><input type="checkbox" checked={Boolean(linkedDirectional)} disabled={!directionals.length} onChange={event => { commitHistory(); setLinkedDirectional(event.target.checked ? directionals[0].id : null); }} /><span>Rotate with directional light</span></label>
+      {linkedDirectional && <label className="field"><span>Linked directional</span><select value={linkedDirectional} onFocus={commitHistory} onChange={event => setLinkedDirectional(event.target.value)}>{directionals.map(light => <option key={light.id} value={light.id}>{light.name}</option>)}</select></label>}
+      {!directionals.length && <small>Add a directional light to link its rotation.</small>}
       <label className="toggle-row">
         <input type="checkbox" checked={backgroundEnabled} onChange={(event) => {
           commitHistory();

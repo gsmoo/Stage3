@@ -1,6 +1,9 @@
 import { create } from "zustand";
+import { directionalYawDelta, rotateDirectionalWithEnvironment } from "../scene/environmentLink";
+import { emptyFx, type FxSettings } from "../scene/fxTypes";
+import { defaultRenderSettings, type RenderSettings } from '../scene/renderQuality.js';
 import * as THREE from "three";
-import { describeCreatedObject } from "../scene/createdObjects";
+import { createSceneObject, describeCreatedObject } from "../scene/createdObjects";
 import { restoreShadowCatcher, type ShadowCatcherSettings } from "../scene/shadowCatcher";
 import { captureInteractionBindings, restoreInteractionBindings, type InteractionBindings } from "../scene/interactionBindings";
 import type { ImageTargetData } from "../scene/imageTargets";
@@ -24,10 +27,14 @@ type ObjectSnapshot = {
     transparent: boolean;
     envMapIntensity: number;
     wireframe: boolean;
+    depthOffset: number;
   } | null;
 };
 
 type SceneSnapshot = {
+  renderSettings: RenderSettings;
+  environmentDirectionalId: string | null;
+  fx: FxSettings;
   objects: ObjectSnapshot[];
   createdObjects: THREE.Object3D[];
   lights: LightConfig[];
@@ -40,6 +47,15 @@ type SceneSnapshot = {
 };
 
 type SceneStore = {
+  renderSettings: RenderSettings;
+  setRenderSettings: (patch: Partial<RenderSettings>) => void;
+  applyBalancedLighting: () => void;
+  fxError: string;
+  setFxError: (error: string) => void;
+  environmentDirectionalId: string | null;
+  fx: FxSettings;
+  setEnvironmentDirectionalId: (id: string | null) => void;
+  setFx: (fx: FxSettings) => void;
   model: UploadedAsset | null;
   models: UploadedAsset[];
   project: ProjectWorkspace;
@@ -87,7 +103,7 @@ type SceneStore = {
   };
   setModel: (asset: UploadedAsset | null) => void;
   updateModel: (asset: UploadedAsset) => void;
-  openSavedScene: (payload: { interactionBindings?: InteractionBindings; shadowCatcher?: ShadowCatcherSettings; createdObjects?: Array<{ object: THREE.Object3D; locked: boolean }>; models: UploadedAsset[]; hdri: UploadedAsset | null; lights: LightConfig[]; environmentPreset: SceneStore["environmentPreset"]; environmentEnabled: boolean; backgroundEnabled: boolean; environmentIntensity: number; backgroundIntensity: number; environmentRotation: number; project?: ProjectWorkspace; helpers?: SceneStore["helpers"]; transformMode?: TransformMode; transformSpace?: "world" | "local"; activeViewportView?: string; animation?: AnimationState; exportPreferences?: ExportPreferences; xrSettings?: XrSettings; modelRestoreSnapshots?: Record<string, ModelUpdateSnapshot>; pendingMaterialEffects?: Record<string, SavedMaterialEffect[]>; interactionTags?: HoverInteractionTag[] }) => void;
+  openSavedScene: (payload: { renderSettings?: RenderSettings; fx?: FxSettings; environmentDirectionalId?: string | null; interactionBindings?: InteractionBindings; shadowCatcher?: ShadowCatcherSettings; createdObjects?: Array<{ object: THREE.Object3D; locked: boolean }>; models: UploadedAsset[]; hdri: UploadedAsset | null; lights: LightConfig[]; environmentPreset: SceneStore["environmentPreset"]; environmentEnabled: boolean; backgroundEnabled: boolean; environmentIntensity: number; backgroundIntensity: number; environmentRotation: number; project?: ProjectWorkspace; helpers?: SceneStore["helpers"]; transformMode?: TransformMode; transformSpace?: "world" | "local"; activeViewportView?: string; animation?: AnimationState; exportPreferences?: ExportPreferences; xrSettings?: XrSettings; modelRestoreSnapshots?: Record<string, ModelUpdateSnapshot>; pendingMaterialEffects?: Record<string, SavedMaterialEffect[]>; interactionTags?: HoverInteractionTag[] }) => void;
   clearModelUpdateSnapshot: () => void;
   setHdri: (asset: UploadedAsset | null) => void;
   setSceneObjects: (assetId: string, nodes: SceneNode[], objects: ObjectRegistry) => void;
@@ -158,6 +174,25 @@ const makeLight = (type: LightConfig["type"], index: number): LightConfig => ({
 });
 
 export const useSceneStore = create<SceneStore>((set, get) => ({
+  renderSettings: defaultRenderSettings(),
+  setRenderSettings: (patch) => set(state => ({ renderSettings: { ...state.renderSettings, ...patch } })),
+  applyBalancedLighting: () => set(state => {
+    const sun = state.lights.find(l=>l.type==='directional' && l.visible)
+      ?? state.lights.find(l=>l.type==='directional') ?? { ...makeLight('directional',1), name: 'Sun' };
+    const lights = state.lights.some(l=>l.id===sun.id) ? state.lights : [...state.lights,sun];
+    return {
+      renderSettings: defaultRenderSettings(), environmentEnabled: true, environmentIntensity: .5,
+      environmentDirectionalId: sun.id, fx: { ...state.fx, enabled: false },
+      lights: lights.map(l=>l.id===sun.id?{...l,intensity:3,castShadow:true,visible:true}:{...l,visible:false}),
+      nodes: state.nodes.map(n=>n.isLight?{...n,visible:n.uuid===sun.id}:n),
+    };
+  }),
+  fxError: '',
+  setFxError: (fxError) => set({ fxError }),
+  environmentDirectionalId: null,
+  fx: emptyFx(),
+  setEnvironmentDirectionalId: (id) => set((state) => ({ environmentDirectionalId: state.lights.some(l => l.id === id && l.type === "directional") ? id : null })),
+  setFx: (fx) => set({ fx }),
   model: null,
   models: [],
   project: { rootName: null, rootPath: null, sceneName: null, ready: false },
@@ -184,7 +219,7 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
   environmentPreset: "studio",
   environmentEnabled: true,
   backgroundEnabled: true,
-  environmentIntensity: 1,
+  environmentIntensity: .5,
   backgroundIntensity: 1,
   environmentRotation: 0,
   sceneCameras: [],
@@ -195,7 +230,7 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
       type: "ambient",
       name: "Ambient fill",
       color: "#ffffff",
-      intensity: 0.35,
+      intensity: 0.04,
       position: [0, 0, 0],
       rotation: [0, 0, 0],
       target: [0, 0, 0],
@@ -207,8 +242,8 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
       type: "directional",
       name: "Directional light",
       color: "#ffffff",
-      intensity: 2.2,
-      position: [4, 6, 3],
+      intensity: 3,
+      position: [-4, 6, 3],
       rotation: [0, 0, 0],
       target: [0, 0, 0],
       visible: true,
@@ -269,13 +304,23 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
     }),
   openSavedScene: (payload) =>
     set((state) => {
-      const runtimeNodes = state.nodes.filter((node) => isRuntimeNode(node) && !state.objects.get(node.uuid)?.userData.stage3Created);
+      const runtimeNodes = state.nodes.filter((node) => isRuntimeNode(node) && node.runtimeKind !== "shadowCatcher" && !state.objects.get(node.uuid)?.userData.stage3Created);
       const runtimeObjects = new Map<string, THREE.Object3D>();
       runtimeNodes.forEach((node) => {
         const object = state.objects.get(node.uuid);
         if (object) runtimeObjects.set(node.uuid, object);
       });
-      restoreShadowCatcher(runtimeObjects.get("shadow-catcher-default"), payload.shadowCatcher);
+      // Older documents stored the implicit catcher separately. Migrate it to
+      // a regular created object, which can now be deleted and undone.
+      if (payload.shadowCatcher && !(payload.createdObjects ?? []).some(({ object }) => object.userData.runtimeKind === "shadowCatcher")) {
+        const catcher = createSceneObject("shadow-catcher")!;
+        catcher.name = "Shadow catcher";
+        catcher.userData.stage3Created = true;
+        catcher.userData.stage3CreateKind = "shadow-catcher";
+        restoreShadowCatcher(catcher, payload.shadowCatcher);
+        runtimeObjects.set(catcher.uuid, catcher);
+        runtimeNodes.push(describeCreatedObject(catcher));
+      }
       const lockedObjects: Record<string, boolean> = {};
       for (const { object, locked } of payload.createdObjects ?? []) {
         runtimeObjects.set(object.uuid, object);
@@ -293,6 +338,10 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
         environmentIntensity: payload.environmentIntensity,
         backgroundIntensity: payload.backgroundIntensity,
         environmentRotation: payload.environmentRotation,
+        environmentDirectionalId: payload.lights.some(l => l.id === payload.environmentDirectionalId && l.type === 'directional') ? payload.environmentDirectionalId! : null,
+        fx: payload.fx ? structuredClone(payload.fx) : emptyFx(),
+        renderSettings: { ...defaultRenderSettings(), ...payload.renderSettings },
+        fxError: '',
         nodes: runtimeNodes,
         objects: runtimeObjects,
         sceneCameras: runtimeNodes.filter((node) => node.isCamera).map(({ uuid, name }) => ({ uuid, name })),
@@ -391,7 +440,7 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
   deleteObject: (uuid) =>
     set((state) => {
       const object = state.objects.get(uuid);
-      if (!object || state.lockedObjects[uuid] || object.userData.runtimeKind === "shadowCatcher") return state;
+      if (!object || state.lockedObjects[uuid]) return state;
       const assetId = object.userData.glbStudioAssetId;
       const isModelRoot = typeof assetId === "string" && object.parent instanceof THREE.Scene;
       const removed = new Set<string>();
@@ -414,6 +463,7 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
         lockedObjects,
         materialEffects,
         lights: state.lights.filter((light) => light.id !== uuid),
+        environmentDirectionalId: state.environmentDirectionalId === uuid ? null : state.environmentDirectionalId,
         sceneCameras: state.sceneCameras.filter((camera) => !removed.has(camera.uuid)),
         activeViewportView: removed.has(state.activeViewportView.slice("camera:".length)) ? "perspective" : state.activeViewportView,
         selectedUuid: null,
@@ -471,7 +521,11 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
   setBackgroundEnabled: (enabled) => set({ backgroundEnabled: enabled }),
   setEnvironmentIntensity: (intensity) => set({ environmentIntensity: Math.max(0, intensity) }),
   setBackgroundIntensity: (intensity) => set({ backgroundIntensity: Math.max(0, intensity) }),
-  setEnvironmentRotation: (rotation) => set({ environmentRotation: rotation }),
+  setEnvironmentRotation: (rotation) => set((state) => ({
+    environmentRotation: rotation,
+    lights: state.lights.map(light => light.id === state.environmentDirectionalId
+      ? rotateDirectionalWithEnvironment(light, rotation - state.environmentRotation) : light),
+  })),
   setSceneCameras: (cameras) => set({ sceneCameras: cameras }),
   setActiveViewportView: (view) => set({ activeViewportView: view }),
   addLight: (type) =>
@@ -480,11 +534,17 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
       return { lights: [...state.lights, light], selectedUuid: light.id };
     }),
   updateLight: (id, patch) =>
-    set((state) => ({
-      lights: state.lights.map((light) => light.id === id ? { ...light, ...patch } : light),
-      nodes: patch.name === undefined ? state.nodes : state.nodes.map((node) => node.uuid === id ? { ...node, name: patch.name! } : node),
-    })),
-  removeLight: (id) => set((state) => ({ lights: state.lights.filter((light) => light.id !== id) })),
+    set((state) => {
+      const before = state.lights.find(light => light.id === id);
+      const after = before ? { ...before, ...patch } : null;
+      return {
+        lights: state.lights.map(light => light.id === id ? after! : light),
+        nodes: patch.name === undefined ? state.nodes : state.nodes.map(node => node.uuid === id ? { ...node, name: patch.name! } : node),
+        environmentRotation: before && after && id === state.environmentDirectionalId
+          ? state.environmentRotation + directionalYawDelta(before, after) : state.environmentRotation,
+      };
+    }),
+  removeLight: (id) => set((state) => ({ lights: state.lights.filter((light) => light.id !== id), environmentDirectionalId: state.environmentDirectionalId === id ? null : state.environmentDirectionalId })),
   updateMaterialEffect: (uuid, patch) =>
     set((state) => ({
       materialEffects: {
@@ -580,6 +640,9 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
         environmentIntensity: previous.environmentIntensity,
         backgroundIntensity: previous.backgroundIntensity,
         environmentRotation: previous.environmentRotation,
+        environmentDirectionalId: previous.environmentDirectionalId,
+        fx: structuredClone(previous.fx),
+        renderSettings: { ...previous.renderSettings },
         history: {
           past: state.history.past.slice(0, -1),
           future: [current, ...state.history.future].slice(0, HISTORY_LIMIT),
@@ -604,6 +667,9 @@ export const useSceneStore = create<SceneStore>((set, get) => ({
         environmentIntensity: next.environmentIntensity,
         backgroundIntensity: next.backgroundIntensity,
         environmentRotation: next.environmentRotation,
+        environmentDirectionalId: next.environmentDirectionalId,
+        fx: structuredClone(next.fx),
+        renderSettings: { ...next.renderSettings },
         history: {
           past: [...state.history.past, current].slice(-HISTORY_LIMIT),
           future: state.history.future.slice(1),
@@ -722,6 +788,7 @@ export function captureModelUpdateSnapshot(state: Pick<SceneStore, "objects" | "
             transparent: material.transparent,
             envMapIntensity: material.envMapIntensity,
             wireframe: material.wireframe,
+            depthOffset: material.polygonOffset ? material.polygonOffsetUnits : 0,
             textureSlots: material.userData.glbStudioTextureSlots,
             uvTiling: material.userData.glbStudioUvTiling ?? [material.map?.repeat.x ?? 1, material.map?.repeat.y ?? 1],
           },
@@ -759,8 +826,11 @@ function getObjectPath(object: THREE.Object3D) {
   return parts.join("/");
 }
 
-function captureSnapshot(state: Pick<SceneStore, "objects" | "lights" | "environmentPreset" | "environmentEnabled" | "backgroundEnabled" | "environmentIntensity" | "backgroundIntensity" | "environmentRotation">): SceneSnapshot {
+function captureSnapshot(state: Pick<SceneStore, "objects" | "lights" | "environmentPreset" | "environmentEnabled" | "backgroundEnabled" | "environmentIntensity" | "backgroundIntensity" | "environmentRotation" | "environmentDirectionalId" | "fx" | "renderSettings">): SceneSnapshot {
   return {
+    environmentDirectionalId: state.environmentDirectionalId,
+    fx: structuredClone(state.fx),
+    renderSettings: { ...state.renderSettings },
     createdObjects: [...state.objects.values()].filter((object) => object.userData.stage3Created),
     objects: Array.from(state.objects.values()).map((object) => {
       const material = object instanceof THREE.Mesh ? object.material : null;
@@ -788,6 +858,7 @@ function captureSnapshot(state: Pick<SceneStore, "objects" | "lights" | "environ
               transparent: standardMaterial.transparent,
               envMapIntensity: standardMaterial.envMapIntensity,
               wireframe: standardMaterial.wireframe,
+              depthOffset: standardMaterial.polygonOffset ? standardMaterial.polygonOffsetUnits : 0,
             }
           : null,
       };
@@ -853,6 +924,8 @@ function applySnapshot(snapshot: SceneSnapshot, objects: ObjectRegistry) {
         material.transparent = item.material.transparent;
         material.envMapIntensity = item.material.envMapIntensity;
         material.wireframe = item.material.wireframe;
+        material.polygonOffsetUnits = item.material.depthOffset;
+        material.polygonOffset = item.material.depthOffset !== 0;
         material.needsUpdate = true;
       }
     }

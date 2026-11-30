@@ -15,6 +15,15 @@ const geometryFactories = {
 
 export function createSceneObject(kind: string): THREE.Object3D | null {
   switch (kind) {
+    case "shadow-catcher": {
+      const mesh = new THREE.Mesh(new THREE.PlaneGeometry(40, 40),
+        new THREE.ShadowMaterial({ color: "#000000", transparent: true, opacity: 0.18 }));
+      mesh.position.set(0, -0.012, 0);
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.receiveShadow = true;
+      mesh.userData.runtimeKind = "shadowCatcher";
+      return mesh;
+    }
     case "empty": return new THREE.Object3D();
     case "group":
     case "anchor":
@@ -43,6 +52,7 @@ export function describeCreatedObject(object: THREE.Object3D): SceneNode {
     isMesh: object instanceof THREE.Mesh,
     isCamera: object instanceof THREE.Camera,
     isLight: false,
+    runtimeKind: object.userData.runtimeKind,
   };
 }
 

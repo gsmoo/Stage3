@@ -3,10 +3,18 @@ import { serializeCreatedObject } from "../scene/createdObjects";
 import { captureShadowCatcher } from "../scene/shadowCatcher";
 import { getImageTarget, resolveImageTargetContent } from "../scene/imageTargets";
 import webXRRuntimeSource from "../scene/webXRRuntime.js?raw";
+import directionalShadowSource from "../scene/directionalShadows.js?raw";
+import renderQualitySource from '../scene/renderQuality.js?raw';
+import { defaultRenderSettings, type RenderSettings } from '../scene/renderQuality.js';
+import fxCatalogSource from "../scene/fxCatalog.js?raw";
+import fxRuntimeSource from "../scene/fxRuntime.js?raw";
+import type { FxSettings } from "../scene/fxTypes";
 import type { HoverInteractionTag, LightConfig, MaterialEffectConfig } from "../types";
 
 type AssetRef = { id: string; name: string };
 type StoreSnapshot = {
+  renderSettings?: RenderSettings;
+  fx?: FxSettings; environmentDirectionalId?: string | null;
   model: AssetRef | null; models: AssetRef[]; hdri: { name: string } | null;
   objects: Map<string, THREE.Object3D>; lights: LightConfig[];
   materialEffects: Record<string, MaterialEffectConfig>; interactionTags: HoverInteractionTag[];
@@ -21,7 +29,7 @@ export const ENVIRONMENT_PRESET_ROOT = "https://raw.githack.com/pmndrs/drei-asse
 
 function relativePath(object: THREE.Object3D) { const id = object.userData.glbStudioAssetId; if (typeof id !== "string") return object.uuid; const out: string[] = []; let item: THREE.Object3D | null = object; while (item && item.userData.glbStudioAssetId === id) { out.unshift(item.name || item.type); item = item.parent; } return out.join("/"); }
 function locate(object: THREE.Object3D) { return { assetId: typeof object.userData.glbStudioAssetId === "string" ? object.userData.glbStudioAssetId : null, path: relativePath(object), name: object.name || object.type, type: object.type }; }
-function materialData(material: THREE.Material, index: number, textures: boolean) { if (!(material instanceof THREE.MeshStandardMaterial)) return null; return { index, name: material.name, color: `#${material.color.getHexString()}`, roughness: material.roughness, metalness: material.metalness, emissive: `#${material.emissive.getHexString()}`, emissiveIntensity: material.emissiveIntensity, normalScale: material.normalScale.toArray(), opacity: material.opacity, transparent: material.transparent, envMapIntensity: material.envMapIntensity, wireframe: material.wireframe, textures: textures ? textureData(material) : null }; }
+function materialData(material: THREE.Material, index: number, textures: boolean) { if (!(material instanceof THREE.MeshStandardMaterial)) return null; return { index, name: material.name, color: `#${material.color.getHexString()}`, roughness: material.roughness, metalness: material.metalness, emissive: `#${material.emissive.getHexString()}`, emissiveIntensity: material.emissiveIntensity, normalScale: material.normalScale.toArray(), opacity: material.opacity, transparent: material.transparent, envMapIntensity: material.envMapIntensity, wireframe: material.wireframe, depthOffset: material.polygonOffset ? material.polygonOffsetUnits : 0, textures: textures ? textureData(material) : null }; }
 
 export function buildSceneConfig(state: StoreSnapshot, include: Partial<ExportIncludeOptions> = {}) {
   const options = { ...DEFAULTS, ...include };
@@ -46,7 +54,7 @@ export function buildSceneConfig(state: StoreSnapshot, include: Partial<ExportIn
   });
   const preset = ENVIRONMENT_PRESET_FILES[state.environmentPreset];
   const hdri = options.hdri && state.hdri ? `hdri/${state.hdri.name}` : options.hdri && state.environmentEnabled && preset ? `hdri/${preset}` : null;
-  const shadow = [...state.objects.values()].find((o) => o.userData.runtimeKind === "shadowCatcher");
+  const shadow = [...state.objects.values()].find((o) => o.userData.runtimeKind === "shadowCatcher" && !o.userData.stage3Created);
   const materialEffects = Object.entries(state.materialEffects).flatMap(([uuid, config]) => { const object = state.objects.get(uuid); const exportedConfig = options.videos ? config : { ...config, video: { ...config.video, enabled: false } }; return object ? [{ target: locate(object), config: exportedConfig }] : []; });
   const interactions = state.interactionTags.map((tag) => ({ id: tag.id, name: tag.name, trigger: tag.trigger, effects: tag.effects, targets: tag.objectUuids.flatMap((uuid) => {
     const target = state.objects.get(uuid); if (!target) return [];
@@ -63,6 +71,9 @@ export function buildSceneConfig(state: StoreSnapshot, include: Partial<ExportIn
     lights: options.lights ? state.lights : [], cameras: options.cameras ? imported.filter((o): o is THREE.Camera => o instanceof THREE.Camera).map((o) => ({ ...locate(o), visible: o.visible, fov: o instanceof THREE.PerspectiveCamera ? o.fov : null, near: o instanceof THREE.PerspectiveCamera || o instanceof THREE.OrthographicCamera ? o.near : 0.1, far: o instanceof THREE.PerspectiveCamera || o instanceof THREE.OrthographicCamera ? o.far : 2000, zoom: o instanceof THREE.PerspectiveCamera || o instanceof THREE.OrthographicCamera ? o.zoom : 1 })) : [],
     objects: imported.map((o) => ({ ...locate(o), visible: o.visible, position: o.position.toArray(), rotation: [o.rotation.x, o.rotation.y, o.rotation.z], scale: o.scale.toArray(), castShadow: o instanceof THREE.Mesh ? o.castShadow : false, receiveShadow: o instanceof THREE.Mesh ? o.receiveShadow : false, materials: o instanceof THREE.Mesh ? (Array.isArray(o.material) ? o.material : [o.material]).map((m, i) => materialData(m, i, options.textures)) : [] })),
     shadowCatcher: captureShadowCatcher(shadow) ?? null,
+    fx: state.fx ?? { enabled: false, effects: [] },
+    renderSettings: state.renderSettings ?? defaultRenderSettings(),
+    environmentDirectionalId: state.environmentDirectionalId ?? null,
     materialEffects, interactions,
     animation: options.animations ? { clips: state.animation.clips, defaultClip: state.animation.activeClip, autoplay: state.animation.autoplay, loop: state.animation.loop, speed: state.animation.speed } : { clips: [], defaultClip: null, autoplay: false, loop: false, speed: 1 },
   };
@@ -80,6 +91,10 @@ import { MeshoptDecoder } from "three/examples/jsm/libs/meshopt_decoder.module.j
 import { RectAreaLightUniformsLib } from "three/examples/jsm/lights/RectAreaLightUniformsLib.js";
 export const sceneConfig=${JSON.stringify(config, null, 2)};
 ${webXRRuntimeSource}
+${renderQualitySource}
+${directionalShadowSource.replace(/^import \{[^\n]*from '\.\/renderQuality\.js';\r?\n/m,'')}
+${fxCatalogSource}
+${fxRuntimeSource.replace(/^import \* as THREE[^\n]*\n/m, '').replace(/^import \{ fxCatalog, fxShaders \}[^\n]*\n/m, '').replace(/^import \{ visibleModelBounds \}[^\n]*\n/m,'')}
 const SPEC="KHR_materials_pbrSpecularGlossiness";
 export async function createPreparedScene({scene,renderer,camera,baseUrl=${JSON.stringify(base)},interactionElement=renderer?.domElement}){
  const loader=new GLTFLoader();loader.register(parser=>new SpecGloss(parser));const texLoader=new THREE.TextureLoader();const draco=new DRACOLoader();draco.setDecoderPath(baseUrl+"decoders/draco/");loader.setDRACOLoader(draco);loader.setMeshoptDecoder(MeshoptDecoder);let ktx2=null;if(renderer){ktx2=new KTX2Loader();ktx2.setTranscoderPath(baseUrl+"decoders/basis/");ktx2.detectSupport(renderer);loader.setKTX2Loader(ktx2)}
@@ -118,9 +133,27 @@ export async function createPreparedScene({scene,renderer,camera,baseUrl=${JSON.
    onSelect: (ray) => interactions.select(interactions.pick(ray)?.object),
    onEnd: interactions.reset,
  }) : null;
+ const directionalShadows = createDirectionalShadowFitter(THREE, scene);
+ directionalShadows.update(Infinity,sceneConfig.renderSettings);
+ if(renderer) applyRendererQuality(THREE,renderer,sceneConfig.renderSettings);
+ const fx = renderer && camera ? createFxRuntime(renderer, scene, camera) : null;
+ let currentFx = sceneConfig.fx, currentQuality = sceneConfig.renderSettings;
+ if (fx) { const size = renderer.getSize(new THREE.Vector2()); fx.setSize(size.x, size.y); fx.setSettings(withContactOcclusion(currentFx,currentQuality)); }
+ let environmentRotation = sceneConfig.environment.rotation;
  let active = null;
  const api = {
    roots, root: roots[0] ?? null, gltfs, gltf: gltfs[0] ?? null, mixers, actions, cameras,
+   // Call update(delta), then render(delta), instead of renderer.render, to include FX.
+   render(delta) { if (fx) fx.render(delta); else if (renderer && camera) renderer.render(scene,camera); },
+   resize(width,height) { fx?.setSize(width,height); },
+   setFx(settings) { currentFx=settings; fx?.setSettings(withContactOcclusion(currentFx,currentQuality)); },
+   setRenderSettings(patch) { currentQuality={...currentQuality,...patch};if(renderer)applyRendererQuality(THREE,renderer,currentQuality);directionalShadows.update(Infinity,currentQuality);fx?.setSettings(withContactOcclusion(currentFx,currentQuality)); },
+   setEnvironmentRotation(rotation) {
+     const delta=rotation-environmentRotation; environmentRotation=rotation;
+     scene.environmentRotation?.set(0,rotation,0); scene.backgroundRotation?.set(0,rotation,0);
+     const linked=lights.find(light=>light.userData.stage3LightId===sceneConfig.environmentDirectionalId);
+     if(linked?.isDirectionalLight){const axis=new THREE.Vector3(0,1,0);linked.position.applyAxisAngle(axis,delta);linked.target.position.applyAxisAngle(axis,delta);linked.updateMatrixWorld();linked.target.updateMatrixWorld();directionalShadows.update(Infinity,currentQuality);}
+   },
    xr: xr ? { start: () => xr.start("immersive-vr", vrOrigin), stop: xr.stop, isPresenting: xr.isPresenting } : null,
    playAnimation(name = sceneConfig.animation.defaultClip, options = {}) {
      const action = name ? actions[name] : null;
@@ -138,11 +171,14 @@ export async function createPreparedScene({scene,renderer,camera,baseUrl=${JSON.
    stopAnimation() { active?.stop(); active = null; },
    update(delta, frame) {
      mixers.forEach(mixer => mixer.update(delta));
+     directionalShadows.update(delta,currentQuality);
      updateEffects(effects, delta);
      if (xr?.isPresenting()) xr.update(frame ?? renderer.xr.getFrame());
      updateHover(hover);
    },
    dispose() {
+     fx?.dispose();
+     directionalShadows.dispose();
      xr?.dispose();
      interactions.dispose();
      videos.forEach(video => { video.pause(); video.removeAttribute("src"); });
@@ -156,9 +192,9 @@ export async function createPreparedScene({scene,renderer,camera,baseUrl=${JSON.
  if (sceneConfig.animation.autoplay && sceneConfig.animation.defaultClip) api.playAnimation();
  return api;
 }
-function pathOf(o,root){const a=[];let x=o;while(x){a.unshift(x.name||x.type);if(x===root)break;x=x.parent}return a.join("/")}function indexRoot(root,id,map){root.traverse(o=>map.set(id+"|"+pathOf(o,root),o))}function find(l,map){return map.get(l.assetId+"|"+l.path)??[...map.values()].find(o=>o.name===l.name&&o.type===l.type)}
-function applyMat(m,c){m.color.set(c.color);m.roughness=c.roughness;m.metalness=c.metalness;m.emissive.set(c.emissive);m.emissiveIntensity=c.emissiveIntensity;m.normalScale.fromArray(c.normalScale);m.opacity=c.opacity;m.transparent=c.transparent;m.envMapIntensity=c.envMapIntensity;m.wireframe=c.wireframe;m.needsUpdate=true}async function applyTextures(m,t,b,l){if(!t)return;for(const[s,f,c]of[["map",t.map,1],["normalMap",t.normalMap,0],["roughnessMap",t.roughnessMap,0],["metalnessMap",t.metalnessMap,0],["aoMap",t.aoMap,0],["emissiveMap",t.emissiveMap,1]]){if(f===null){m[s]=null;continue}if(!f)continue;const x=await l.loadAsync(b+f);x.flipY=false;x.wrapS=x.wrapT=THREE.RepeatWrapping;x.colorSpace=c?THREE.SRGBColorSpace:THREE.NoColorSpace;m[s]=x}m.aoMapIntensity=t.aoMapIntensity??m.aoMapIntensity;m.needsUpdate=true}
-function makeLight(c){let l=null;if(c.type==="ambient")l=new THREE.AmbientLight(c.color,c.intensity);if(c.type==="hemisphere")l=new THREE.HemisphereLight(c.color,0x2a2f3a,c.intensity);if(c.type==="directional")l=new THREE.DirectionalLight(c.color,c.intensity);if(c.type==="point")l=new THREE.PointLight(c.color,c.intensity);if(c.type==="spot")l=new THREE.SpotLight(c.color,c.intensity,0,0.45,0.4);if(c.type==="rect")l=new THREE.RectAreaLight(c.color,c.intensity,c.width??2,c.height??2);if(!l)return null;l.name=c.name;l.position.fromArray(c.position);if(c.rotation)l.rotation.set(...c.rotation);l.castShadow=["directional","point","spot"].includes(c.type)&&c.castShadow;if(c.type==="directional")l.shadow.mapSize.set(2048,2048);if(l.target&&c.target)l.target.position.fromArray(c.target);return l}
+function pathOf(o,root){const a=[];let x=o;while(x){a.unshift(x.name||x.type);if(x===root)break;x=x.parent}return a.join("/")}function indexRoot(root,id,map){root.traverse(o=>{o.userData.glbStudioAssetId=id;o.userData.glbStudioSourcePath??=pathOf(o,root);map.set(id+"|"+pathOf(o,root),o)})}function find(l,map){return map.get(l.assetId+"|"+l.path)??[...map.values()].find(o=>o.name===l.name&&o.type===l.type)}
+function applyMat(m,c){m.color.set(c.color);m.roughness=c.roughness;m.metalness=c.metalness;m.emissive.set(c.emissive);m.emissiveIntensity=c.emissiveIntensity;m.normalScale.fromArray(c.normalScale);m.opacity=c.opacity;m.transparent=c.transparent;m.envMapIntensity=c.envMapIntensity;m.wireframe=c.wireframe;m.polygonOffsetUnits=c.depthOffset??0;m.polygonOffset=m.polygonOffsetUnits!==0;m.needsUpdate=true}async function applyTextures(m,t,b,l){if(!t)return;for(const[s,f,c]of[["map",t.map,1],["normalMap",t.normalMap,0],["roughnessMap",t.roughnessMap,0],["metalnessMap",t.metalnessMap,0],["aoMap",t.aoMap,0],["emissiveMap",t.emissiveMap,1]]){if(f===null){m[s]=null;continue}if(!f)continue;const x=await l.loadAsync(b+f);x.flipY=false;x.wrapS=x.wrapT=THREE.RepeatWrapping;x.colorSpace=c?THREE.SRGBColorSpace:THREE.NoColorSpace;m[s]=x}m.aoMapIntensity=t.aoMapIntensity??m.aoMapIntensity;m.needsUpdate=true}
+function makeLight(c){let l=null;if(c.type==="ambient")l=new THREE.AmbientLight(c.color,c.intensity);if(c.type==="hemisphere")l=new THREE.HemisphereLight(c.color,0x2a2f3a,c.intensity);if(c.type==="directional")l=new THREE.DirectionalLight(c.color,c.intensity);if(c.type==="point")l=new THREE.PointLight(c.color,c.intensity);if(c.type==="spot")l=new THREE.SpotLight(c.color,c.intensity,0,0.45,0.4);if(c.type==="rect")l=new THREE.RectAreaLight(c.color,c.intensity,c.width??2,c.height??2);if(!l)return null;l.name=c.name;l.userData.stage3LightId=c.id;l.position.fromArray(c.position);if(c.rotation)l.rotation.set(...c.rotation);l.castShadow=["directional","point","spot"].includes(c.type)&&c.castShadow;if(c.type==="directional")l.shadow.mapSize.set(2048,2048);if(l.target&&c.target)l.target.position.fromArray(c.target);return l}
 function copyCamera(target,source){source.updateWorldMatrix(true,false);source.getWorldPosition(target.position);source.getWorldQuaternion(target.quaternion);if(target.isPerspectiveCamera&&source.isPerspectiveCamera){target.fov=source.fov;target.near=source.near;target.far=source.far;target.zoom=source.zoom;target.updateProjectionMatrix()}}
 function setupEffects(list,index,base,out,videos){for(const e of list){const mesh=find(e.target,index),m=Array.isArray(mesh?.material)?mesh.material[0]:mesh?.material;if(!m?.isMeshStandardMaterial)continue;const original={map:m.map,color:m.emissive.clone(),intensity:m.emissiveIntensity};if(e.config.video.enabled&&e.config.video.name){const v=document.createElement("video");v.src=base+"videos/"+e.config.video.name;v.muted=e.config.video.muted;v.loop=e.config.video.loop;v.playsInline=true;v.autoplay=true;const t=new THREE.VideoTexture(v);t.colorSpace=THREE.SRGBColorSpace;m.map=t;m.needsUpdate=true;v.play().catch(()=>{});videos.push(v)}out.push({m,c:e.config,o:original,time:0})}}function updateEffects(list,dt){for(const e of list){e.time+=dt;if(e.c.panner.enabled&&e.m.map){e.m.map.wrapS=e.m.map.wrapT=THREE.RepeatWrapping;e.m.map.offset.x=(e.m.map.offset.x+e.c.panner.speedU*dt)%1;e.m.map.offset.y=(e.m.map.offset.y+e.c.panner.speedV*dt)%1}if(e.c.pulse.enabled){e.m.emissive.set(e.c.pulse.color);e.m.emissiveIntensity=(Math.sin(e.time*Math.PI*2*e.c.pulse.speed)+1)*.5*e.c.pulse.intensity}else{e.m.emissive.copy(e.o.color);e.m.emissiveIntensity=e.o.intensity}}}
 function resolveTags(tags, index) {

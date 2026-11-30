@@ -1,0 +1,40 @@
+<!doctype html><html><head><title>Lighting render check</title></head><body style="margin:0"><pre id="result" style="display:none">RUNNING</pre>
+<script type="module">
+import * as THREE from 'three';
+import {RoomEnvironment} from 'three/examples/jsm/environments/RoomEnvironment.js';
+import {createDirectionalShadowFitter} from '../src/scene/directionalShadows.js';
+import {defaultRenderSettings,applyRendererQuality,withContactOcclusion} from '../src/scene/renderQuality.js';
+import {createFxRuntime} from '../src/scene/fxRuntime.js';
+try {
+  const renderer=new THREE.WebGLRenderer({antialias:true,preserveDrawingBuffer:true});renderer.setSize(1200,800);document.body.append(renderer.domElement);
+  const quality=defaultRenderSettings();applyRendererQuality(THREE,renderer,quality);
+  const scene=new THREE.Scene();scene.background=new THREE.Color('#242832');
+  const pmrem=new THREE.PMREMGenerator(renderer);const room=new RoomEnvironment();
+  const env=pmrem.fromScene(room,.04);scene.environment=env.texture;scene.environmentIntensity=.5;room.dispose();
+  const city=new THREE.Group();scene.add(city);
+  function box(x,y,z,w,h,d,color){const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),new THREE.MeshStandardMaterial({color,roughness:.85}));m.position.set(x,y,z);m.castShadow=m.receiveShadow=true;city.add(m);return m;}
+  box(0,-.15,0,34,.3,30,'#81858b');
+  for(const x of [-9,0,9])for(const z of [-8,3]){
+    const h=5+((x+z+40)%4);box(x,h/2,z,5,h,5,x===0?'#9b6553':'#c0b39e');
+    box(x,h+.1,z,5.3,.2,5.3,'#a6a3a0');
+    for(let floor=0;floor<Math.floor(h/2);floor++)for(const dx of [-1.5,0,1.5]){
+      box(x+dx,1.1+floor*2,z+2.52,.8,1.2,.08,'#354454');
+      box(x+dx,.5+floor*2,z+2.7,1,.08,.5,'#d6d4cd');
+    }
+  }
+  const sun=new THREE.DirectionalLight('#fff3df',3);sun.position.set(-4,6,3);sun.castShadow=true;scene.add(sun,sun.target);
+  const camera=new THREE.PerspectiveCamera(45,1.5,.1,1000);camera.position.set(27,25,32);camera.lookAt(0,2,0);camera.updateMatrixWorld();
+  let shaderError='';renderer.debug.onShaderError=(gl,p,v,f)=>{shaderError=gl.getShaderInfoLog(f)};
+  const shadows=createDirectionalShadowFitter(THREE,scene);
+  const fx=createFxRuntime(renderer,scene,camera,error=>{if(error)throw new Error(error)});
+  fx.setSize(1200,800);fx.setSettings(withContactOcclusion({enabled:false,effects:[]},quality));
+  for(const scale of [.01,1000,1]){
+    city.scale.setScalar(scale);camera.position.set(27*scale,25*scale,32*scale);camera.near=.1*scale;camera.far=1000*scale;camera.lookAt(0,2*scale,0);camera.updateProjectionMatrix();camera.updateMatrixWorld();
+    shadows.update(Infinity,quality);fx.setSettings(withContactOcclusion({enabled:false,effects:[]},quality));fx.render(.3);fx.render(.3);
+    if(shaderError)throw new Error(shaderError);
+    const error=renderer.getContext().getError();if(error)throw new Error('WebGL '+error);
+    if(sun.shadow.camera.near<=0)throw new Error('Invalid shadow depth');
+  }
+  document.getElementById('result').textContent='PASS';document.title='PASS';
+}catch(error){document.getElementById('result').textContent='FAIL '+error.stack;document.title='FAIL';}
+</script></body></html>

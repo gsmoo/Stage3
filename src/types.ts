@@ -110,6 +110,7 @@ export type ModelUpdateSnapshot = {
     transparent: boolean;
     envMapIntensity: number;
     wireframe: boolean;
+    depthOffset?: number;
     textureSlots?: unknown;
     uvTiling?: [number, number];
   }>;
